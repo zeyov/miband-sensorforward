@@ -1,0 +1,749 @@
+<template>
+  <div class="page">
+    <!-- 主页面 -->
+    <div class="safe" if="{{!showDiag}}">
+      <div class="topbar">
+        <text class="brand">传感器中继</text>
+        <text class="link" onclick="openDiag">诊断</text>
+      </div>
+
+      <div class="status">
+        <div class="dot {{connOk ? 'dot-on' : 'dot-off'}}"></div>
+        <text class="status-text">{{connText}}</text>
+      </div>
+
+      <div class="card">
+        <text class="mag">{{magText}}</text>
+        <text class="unit">g · 合加速度</text>
+        <div class="axes">
+          <div class="axis">
+            <text class="axis-name">X</text>
+            <text class="axis-val">{{axText}}</text>
+          </div>
+          <div class="axis">
+            <text class="axis-name">Y</text>
+            <text class="axis-val">{{ayText}}</text>
+          </div>
+          <div class="axis">
+            <text class="axis-name">Z</text>
+            <text class="axis-val">{{azText}}</text>
+          </div>
+        </div>
+      </div>
+
+      <div class="stats">
+        <text class="stat">{{rateText}}</text>
+        <text class="stat">{{frameText}}</text>
+      </div>
+      <text class="comms">{{commsText}}</text>
+
+      <div class="controls">
+        <div class="rates">
+          <div class="chip {{item.key === intervalKey ? 'chip-on' : ''}}" for="{{rates}}" tid="key" onclick="pickRate($item)">
+            <text class="chip-label {{item.key === intervalKey ? 'chip-label-on' : ''}}">{{item.label}}</text>
+          </div>
+        </div>
+        <input class="btn {{running ? 'btn-stop' : 'btn-start'}}" type="button" value="{{running ? '停止采样' : '开始采样'}}" onclick="toggle" />
+        <text class="tip">{{tip}}</text>
+      </div>
+    </div>
+
+    <!-- 诊断页面 -->
+    <div class="safe" if="{{showDiag}}">
+      <div class="topbar">
+        <text class="brand">诊断</text>
+        <text class="link" onclick="closeDiag">返回</text>
+      </div>
+      <scroll class="diag-scroll" scroll-y="true">
+        <div class="diag-inner">
+          <div class="kv">
+            <text class="k">连接</text>
+            <text class="v">{{connText}}</text>
+          </div>
+          <div class="kv">
+            <text class="k">手机App</text>
+            <text class="v">{{apkText}}</text>
+          </div>
+          <div class="kv">
+            <text class="k">采样</text>
+            <text class="v">{{running ? '运行中' : '已停止'}}</text>
+          </div>
+          <div class="kv">
+            <text class="k">间隔</text>
+            <text class="v">{{intervalMs}} ms</text>
+          </div>
+          <div class="kv">
+            <text class="k">帧/样本</text>
+            <text class="v">{{framesText}}</text>
+          </div>
+          <div class="kv">
+            <text class="k">队列/丢弃</text>
+            <text class="v">{{queueText}}</text>
+          </div>
+          <div class="kv">
+            <text class="k">发送</text>
+            <text class="v">{{commsText}}</text>
+          </div>
+          <div class="kv">
+            <text class="k">载荷格式</text>
+            <text class="v">{{modeText}}</text>
+          </div>
+          <div class="kv">
+            <text class="k">设备</text>
+            <text class="v">{{deviceText}}</text>
+          </div>
+        </div>
+      </scroll>
+      <div class="diag-actions">
+        <input class="btn-small" type="button" value="重新连接" onclick="reconnect" />
+        <input class="btn-small" type="button" value="清零统计" onclick="resetStats" />
+      </div>
+      <text class="tip">{{diagTip}}</text>
+    </div>
+  </div>
+</template>
+
+<script>
+import sensor from '@system.sensor'
+import device from '@system.device'
+import brightness from '@system.brightness'
+import { createBridge } from '../../common/bridge'
+import { INTERVALS, formatFixed, round3 } from '../../common/protocol'
+
+const FLUSH_AT = 8
+const FLUSH_MS = 200
+const UI_MS = 200
+
+export default {
+  private: {
+    rates: INTERVALS,
+    intervalKey: 'ui',
+    intervalMs: 60,
+    running: false,
+    connOk: false,
+    connText: '未连接手机',
+    apkText: '未知',
+    magText: '1.00',
+    axText: '+0.00',
+    ayText: '+0.00',
+    azText: '+0.00',
+    rateText: '0.0 Hz',
+    frameText: '0 帧',
+    framesText: '0 / 0',
+    queueText: '0 / 0',
+    commsText: '发送 0 · 失败 0',
+    modeText: 'object',
+    deviceText: '—',
+    tip: '需同包名同签名手机App',
+    diagTip: '',
+    showDiag: false
+  },
+
+  onInit() {
+    this.pending = []
+    this.lastSeq = -1
+    this.hzWindow = []
+    this.lastUI = 0
+    this.bridgeStarted = false
+    this.bridge = createBridge({
+      status: (s) => {
+        this.applyReady(!!(s && s.ready))
+      },
+      apk: (code) => {
+        this.apkText = this.apkLabel(code)
+      },
+      command: (msg) => {
+        this.onCommand(msg)
+      },
+      error: (e) => {
+        const where = (e && e.where) || 'send'
+        this.diagTip = '通信错误 ' + where + ':' + (e && e.code)
+        this.refreshCounters()
+      },
+      diag: (res) => {
+        this.diagTip = '诊断结果 ' + (res && res.status)
+      }
+    })
+  },
+
+  onReady() {
+    this.bridge.setIntervalMs(this.intervalMs)
+    this.readDeviceInfo()
+    this.tickTimer = setInterval(() => {
+      this.tick()
+    }, 500)
+  },
+
+  onDestroy() {
+    this.stopSampling(true)
+    if (this.tickTimer) {
+      clearInterval(this.tickTimer)
+      this.tickTimer = null
+    }
+    if (this.flushTimer) {
+      clearInterval(this.flushTimer)
+      this.flushTimer = null
+    }
+    if (this.bridge) this.bridge.dispose()
+  },
+
+  startBridgeOnce() {
+    if (this.bridgeStarted) return
+    this.bridgeStarted = true
+    this.bridge.start()
+  },
+
+  toggle() {
+    if (this.running) this.stopSampling(false)
+    else this.startSampling()
+  },
+
+  startSampling() {
+    if (this.running) return
+    const self = this
+    this.pending = []
+    this.hzWindow = []
+    this.running = true
+    this.tip = '正在采样（屏幕常亮）'
+    try {
+      brightness.setKeepScreenOn({ keepScreenOn: true })
+    } catch (e) {}
+    this.subscribeSensor(this.intervalKey)
+    if (this.flushTimer) clearInterval(this.flushTimer)
+    this.flushTimer = setInterval(function () {
+      self.flush()
+    }, FLUSH_MS)
+    this.bridge.sendEvent('start', { interval: this.intervalMs })
+  },
+
+  stopSampling(silent) {
+    if (!this.running) return
+    this.running = false
+    try {
+      sensor.unsubscribeAccelerometer()
+    } catch (e) {
+      console.log('[sensor] unsubscribe failed', e)
+    }
+    if (this.flushTimer) {
+      clearInterval(this.flushTimer)
+      this.flushTimer = null
+    }
+    this.flush()
+    try {
+      brightness.setKeepScreenOn({ keepScreenOn: false })
+    } catch (e) {}
+    this.bridge.sendEvent('stop', { interval: this.intervalMs })
+    if (!silent) this.tip = '已停止，共发 ' + this.bridge.stats().samples + ' 个样本'
+  },
+
+  subscribeSensor(key) {
+    const self = this
+    sensor.subscribeAccelerometer({
+      interval: key,
+      callback: function (ret) {
+        const t = Date.now()
+        const sample = [round3(ret.x), round3(ret.y), round3(ret.z), t]
+        self.pending.push(sample)
+        self.lastSample = sample
+        self.hzWindow.push(t)
+        if (self.pending.length >= FLUSH_AT) self.flush()
+      },
+      fail: function (data, code) {
+        console.log('[sensor] subscribe fail', data, code)
+        self.running = false
+        if (self.flushTimer) {
+          clearInterval(self.flushTimer)
+          self.flushTimer = null
+        }
+        self.tip = '不支持加速度传感器 (' + code + ')'
+        self.bridge.sendEvent('error', { reason: 'sensor:' + code })
+      }
+    })
+  },
+
+  pickRate(item) {
+    if (!item || item.key === this.intervalKey) return
+    if (this.running) this.flush()
+    this.intervalKey = item.key
+    this.intervalMs = item.ms
+    this.bridge.setIntervalMs(item.ms)
+    this.tip = '采样间隔 ' + item.label
+    if (this.running) {
+      try {
+        sensor.unsubscribeAccelerometer()
+      } catch (e) {}
+      this.subscribeSensor(item.key)
+      this.bridge.sendEvent('rate', { interval: item.ms })
+    }
+  },
+
+  flush() {
+    if (!this.pending || 0 === this.pending.length) return
+    const batch = this.pending
+    this.pending = []
+    this.lastSeq = this.bridge.pushBatch(batch, this.intervalMs)
+    this.refreshCounters()
+  },
+
+  tick() {
+    const now = Date.now()
+    this.hzWindow = this.hzWindow.filter(function (t) {
+      return now - t <= 1000
+    })
+    const hz = this.hzWindow.length
+    this.rateText = hz.toFixed(1) + ' Hz'
+    if (this.lastSample && now - this.lastUI >= UI_MS) {
+      this.lastUI = now
+      const x = this.lastSample[0]
+      const y = this.lastSample[1]
+      const z = this.lastSample[2]
+      this.axText = formatFixed(x, 2)
+      this.ayText = formatFixed(y, 2)
+      this.azText = formatFixed(z, 2)
+      this.magText = Math.sqrt(x * x + y * y + z * z).toFixed(2)
+    }
+    this.refreshCounters()
+    if (this.bridge.isReady() && now - (this.lastDbgAt || 0) > 5000) {
+      this.lastDbgAt = now
+      const s = this.bridge.stats()
+      this.bridge.sendObject({
+        t: 'dbg',
+        v: 1,
+        ts: now,
+        ready: s.ready,
+        mode: s.mode,
+        sent: s.sent,
+        failed: s.failed,
+        timeouts: s.timeouts,
+        queued: s.queued,
+        dropped: s.dropped,
+        samples: s.samples,
+        err: s.lastError
+      })
+    }
+  },
+
+  refreshCounters() {
+    const s = this.bridge.stats()
+    this.framesText = s.frames + ' / ' + s.samples
+    this.queueText = s.queued + ' / ' + s.dropped
+    this.commsText = '发送 ' + s.sent + ' · 失败 ' + s.failed + (s.timeouts ? ' · 超时 ' + s.timeouts : '')
+    if (s.queued > 0) this.frameText = s.frames + ' 帧 · 待发' + s.queued
+    else this.frameText = s.frames + ' 帧'
+    this.apkText = this.apkLabel(s.apkStatus)
+    this.modeText = 'string' === s.mode ? '字符串' : '对象'
+    if (s.failed > 0) this.tip = '发送失败 ' + s.failed + ' 次，看诊断页'
+  },
+
+  applyReady(ready) {
+    this.connOk = ready
+    if (ready) {
+      this.connText = '已连接手机'
+      const s = this.bridge.stats()
+      if (s.sent > 0) this.tip = '数据已转发 ' + s.sent + ' 帧'
+      else this.tip = '链路已建立，等待首帧'
+    } else {
+      this.connText = '未连接手机'
+      this.tip = '请打开手机端 传感器中继 App'
+    }
+  },
+
+  apkLabel(code) {
+    if (-1 === code || null == code) return '未知'
+    return '状态 ' + code
+  },
+
+  reconnect() {
+    this.diagTip = '正在重新连接…'
+    this.bridge.start()
+  },
+
+  resetStats() {
+    this.bridge.resetStats()
+    this.refreshCounters()
+    this.diagTip = '统计已清零'
+  },
+
+  onCommand(msg) {
+    this.diagTip = '收到命令 ' + msg.c
+    if ('start' !== msg.c || this.running) {
+      if ('stop' === msg.c && this.running) this.stopSampling(false)
+      else if ('rate' === msg.c && msg.r) {
+        for (let i = 0; i < INTERVALS.length; i++) {
+          if (INTERVALS[i].ms === msg.r) this.pickRate(INTERVALS[i])
+        }
+      } else if ('ping' === msg.c) {
+        const st = this.bridge.stats()
+        this.bridge.sendObject({
+          t: 'pong',
+          v: 1,
+          ts: Date.now(),
+          interval: this.intervalMs,
+          samples: st.samples,
+          sent: st.sent,
+          failed: st.failed
+        })
+      }
+    } else this.startSampling()
+  },
+
+  readDeviceInfo() {
+    const self = this
+    const fallback = function () {
+      self.deviceText = '不可用'
+      self.deviceInfo = {}
+      self.bridge.setDeviceInfo(self.deviceInfo)
+      self.startBridgeOnce()
+    }
+    try {
+      device.getInfo({
+        success: function (ret) {
+          self.deviceText = (ret.brand || '') + ' ' + (ret.model || '')
+          self.deviceInfo = {
+            brand: ret.brand || '',
+            model: ret.model || '',
+            osVersion: ret.osVersionName || '',
+            platformVersion: ret.platformVersionName || '',
+            deviceType: ret.deviceType || ''
+          }
+          self.bridge.setDeviceInfo(self.deviceInfo)
+          self.startBridgeOnce()
+        },
+        fail: fallback
+      })
+    } catch (e) {
+      fallback()
+    }
+  },
+
+  openDiag() {
+    this.showDiag = true
+    this.diagTip = ''
+    this.bridge.diagnose(3000)
+  },
+
+  closeDiag() {
+    this.showDiag = false
+  }
+}
+</script>
+
+<style>
+/* ---------- 基础：按 192x490 胶囊屏设计（px 随 designWidth 等比缩放） ---------- */
+.page {
+  width: 100%;
+  height: 100%;
+  background-color: #000000;
+  flex-direction: column;
+}
+/* 安全区容器：胶囊屏上下圆弧留白，内容宽度弹性自适应 */
+.safe {
+  flex: 1;
+  flex-direction: column;
+  padding-top: 50px;
+  padding-bottom: 28px;
+  padding-left: 12px;
+  padding-right: 12px;
+}
+.topbar {
+  width: 100%;
+  height: 24px;
+  flex-direction: row;
+  justify-content: space-between;
+  align-items: center;
+}
+.brand {
+  font-size: 15px;
+  color: #ffffff;
+  font-weight: bold;
+  lines: 1;
+}
+.link {
+  font-size: 11px;
+  color: #4ea1ff;
+  lines: 1;
+}
+.status {
+  width: 100%;
+  height: 18px;
+  margin-top: 2px;
+  flex-direction: row;
+  align-items: center;
+}
+.dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 4px;
+  margin-right: 6px;
+}
+.dot-on {
+  background-color: #3ddc84;
+}
+.dot-off {
+  background-color: #ff6b57;
+}
+.status-text {
+  font-size: 11px;
+  color: #9aa0a6;
+  lines: 1;
+  text-overflow: ellipsis;
+}
+/* 主体读数卡片：占满剩余高度（flex:1），不用固定高度 */
+.card {
+  width: 100%;
+  flex: 1;
+  margin-top: 6px;
+  margin-bottom: 6px;
+  border-radius: 20px;
+  background-color: #16181d;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+}
+.mag {
+  font-size: 48px;
+  line-height: 52px;
+  color: #ffffff;
+  font-weight: bold;
+}
+.unit {
+  font-size: 10px;
+  color: #6f7680;
+  margin-top: 2px;
+  lines: 1;
+}
+.axes {
+  width: 100%;
+  margin-top: 8px;
+  flex-direction: row;
+  justify-content: space-between;
+}
+.axis {
+  flex: 1;
+  flex-direction: column;
+  align-items: center;
+}
+.axis-name {
+  font-size: 10px;
+  color: #6f7680;
+  lines: 1;
+}
+.axis-val {
+  font-size: 14px;
+  color: #c9ced6;
+  lines: 1;
+}
+.stats {
+  width: 100%;
+  flex-direction: row;
+  justify-content: space-between;
+  align-items: center;
+}
+.stat {
+  font-size: 10px;
+  color: #9aa0a6;
+  lines: 1;
+}
+.comms {
+  width: 100%;
+  margin-top: 2px;
+  font-size: 9px;
+  color: #6f7680;
+  lines: 1;
+  text-overflow: ellipsis;
+}
+.controls {
+  width: 100%;
+  flex-direction: column;
+  margin-top: 6px;
+}
+.rates {
+  width: 100%;
+  flex-direction: row;
+  justify-content: space-between;
+}
+.chip {
+  width: 31%;
+  height: 28px;
+  border-radius: 14px;
+  background-color: #16181d;
+  justify-content: center;
+  align-items: center;
+}
+.chip-on {
+  background-color: #1d3a5f;
+}
+.chip-label {
+  font-size: 11px;
+  color: #7f858e;
+  text-align: center;
+  lines: 1;
+}
+.chip-label-on {
+  color: #8cc4ff;
+}
+/* 主按钮必须是 input[type=button]，text 组件没有按钮布局 */
+.btn {
+  width: 100%;
+  height: 42px;
+  margin-top: 8px;
+  border-radius: 21px;
+  font-size: 15px;
+  color: #ffffff;
+  background-color: #2b6df6;
+}
+.btn-start {
+  background-color: #2b6df6;
+}
+.btn-stop {
+  background-color: #d9433a;
+}
+.tip {
+  width: 100%;
+  margin-top: 6px;
+  font-size: 9px;
+  line-height: 12px;
+  color: #6f7680;
+  text-align: center;
+  lines: 2;
+  text-overflow: ellipsis;
+}
+/* ---------- 诊断页（内容可滚动，操作按钮固定在底部） ---------- */
+.diag-scroll {
+  flex: 1;
+  width: 100%;
+  margin-top: 4px;
+}
+.diag-inner {
+  width: 100%;
+  flex-direction: column;
+}
+.kv {
+  width: 100%;
+  height: 26px;
+  flex-direction: row;
+  justify-content: space-between;
+  align-items: center;
+  border-bottom-width: 1px;
+  border-bottom-style: solid;
+  border-bottom-color: #1b1f27;
+}
+.k {
+  width: 38%;
+  font-size: 10px;
+  color: #6f7680;
+  lines: 1;
+}
+.v {
+  flex: 1;
+  font-size: 10px;
+  color: #d7dbe2;
+  text-align: right;
+  lines: 1;
+  text-overflow: ellipsis;
+}
+.diag-actions {
+  width: 100%;
+  flex-direction: column;
+  margin-top: 4px;
+}
+.btn-small {
+  width: 100%;
+  height: 30px;
+  margin-top: 5px;
+  border-radius: 15px;
+  font-size: 11px;
+  color: #d7dbe2;
+  background-color: #23262d;
+}
+/* ---------- 矮屏 / 圆屏 / 矩形屏（aspect-ratio >= 1/2）自适应紧凑模式 ---------- */
+@media screen and (aspect-ratio >= 1/2) {
+  .safe {
+    padding-top: 20px;
+    padding-bottom: 14px;
+    padding-left: 10px;
+    padding-right: 10px;
+  }
+  .topbar {
+    height: 20px;
+  }
+  .brand {
+    font-size: 13px;
+  }
+  .link {
+    font-size: 10px;
+  }
+  .status {
+    height: 16px;
+    margin-top: 1px;
+  }
+  .card {
+    margin-top: 4px;
+    margin-bottom: 4px;
+    border-radius: 16px;
+  }
+  .mag {
+    font-size: 32px;
+    line-height: 34px;
+  }
+  .unit {
+    display: none;
+  }
+  .axes {
+    margin-top: 4px;
+  }
+  .axis-val {
+    font-size: 12px;
+  }
+  .stat {
+    font-size: 9px;
+  }
+  .comms {
+    display: none;
+  }
+  .controls {
+    margin-top: 4px;
+  }
+  .chip {
+    height: 24px;
+    border-radius: 12px;
+  }
+  .chip-label {
+    font-size: 10px;
+  }
+  .btn {
+    height: 34px;
+    margin-top: 5px;
+    border-radius: 17px;
+    font-size: 13px;
+  }
+  .tip {
+    margin-top: 4px;
+    font-size: 8px;
+    line-height: 10px;
+    lines: 1;
+  }
+  .kv {
+    height: 20px;
+  }
+  .k {
+    font-size: 9px;
+  }
+  .v {
+    font-size: 9px;
+  }
+  .btn-small {
+    height: 24px;
+    margin-top: 3px;
+    border-radius: 12px;
+    font-size: 10px;
+  }
+}
+/* 圆屏两侧额外留白 */
+@media screen and (shape: circle) {
+  .safe {
+    padding-left: 28px;
+    padding-right: 28px;
+  }
+}
+</style>

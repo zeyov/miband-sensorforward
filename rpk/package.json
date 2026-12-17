@@ -1,0 +1,13 @@
+{
+  "name": "sensor-forward-bridge",
+  "version": "1.1.0",
+  "private": true,
+  "description": "Xiaomi Vela watch app: stream 3-axis accelerometer samples to the companion Android app",
+  "scripts": {
+    "build": "aiot build",
+    "release": "aiot release"
+  },
+  "devDependencies": {
+    "aiot-toolkit": "2.0.5"
+  }
+}

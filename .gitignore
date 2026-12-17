@@ -1,0 +1,60 @@
+# ===== OS / editor =====
+.DS_Store
+Thumbs.db
+desktop.ini
+.idea/
+.vscode/
+*.iml
+*.swp
+*.swo
+
+# ===== logs / temp =====
+*.log
+.temp_rpk/
+tmp/
+temp/
+
+# ===== Python =====
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.venv/
+venv/
+env/
+
+# ===== Node / aiot-toolkit =====
+node_modules/
+tools/node_modules/
+npm-debug.log*
+yarn-error.log*
+
+# ===== Vela RPK build outputs =====
+rpk/build/
+rpk/dist/
+rpk/node_modules/
+
+# ===== Android / Gradle build outputs =====
+.gradle/
+android/.gradle/
+android/build/
+android/app/build/
+android/.kotlin/
+android/captures/
+android/local.properties
+*.apk
+*.aab
+*.ap_
+*.dex
+
+# ===== Release binaries (published via GitHub Releases) =====
+dist/
+
+# ===== Local runtime data (recordings, labels, settings) =====
+host/data/
+tools/__pycache__/
+
+# ===== Original legacy packages (kept locally only) =====
+legacy/

@@ -1,0 +1,10 @@
+<script>
+export default {
+  onCreate() {
+    console.log('[sensor-forward] app created')
+  },
+  onDestroy() {
+    console.log('[sensor-forward] app destroyed')
+  }
+}
+</script>
