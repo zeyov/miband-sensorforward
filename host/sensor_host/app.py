@@ -105,6 +105,8 @@ C_PLOT_SPINE = C["plot_spine"]
 
 MAX_VISIBLE_POINTS = 1800
 DARK_TEXT = "#14213A"
+# 1 ms guard band so selections never share a boundary sample with an annotation.
+SEL_GAP_S = 0.001
 
 
 def _relative_luminance(hex_color: str) -> float:
@@ -1814,6 +1816,94 @@ class HostApp(ctk.CTk):
                 best = et
         return best if best is not None else t
 
+    # --- overlap protection: new/edited ranges may not overlap existing annotations ---
+
+    def _annotation_obstacles(self, exclude_idx: Optional[int] = None):
+        """Merged occupied intervals (seconds, relative to t0) of existing annotations."""
+        d = self.session
+        if d is None:
+            return []
+        dur = max(d.duration_s, 0.001)
+        intervals = []
+        for i, ann in enumerate(self.annotations):
+            if exclude_idx is not None and i == exclude_idx:
+                continue
+            s = max(0.0, ann.start_s(d.t0_ms))
+            e = min(dur, ann.end_s(d.t0_ms))
+            if e > s + 1e-9:
+                intervals.append((s, e))
+        intervals.sort()
+        merged = []
+        for s, e in intervals:
+            if merged and s <= merged[-1][1] + 1e-9:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], e))
+            else:
+                merged.append((s, e))
+        return merged
+
+    def _free_components(self, obstacles):
+        """Unoccupied time intervals (seconds) between obstacles."""
+        if self.session is None:
+            return []
+        dur = max(self.session.duration_s, 0.001)
+        comps = []
+        cursor = 0.0
+        for s, e in obstacles:
+            if s > cursor + 1e-9:
+                comps.append((cursor, s))
+            if e > cursor:
+                cursor = e
+        if cursor < dur - 1e-9:
+            comps.append((cursor, dur))
+        return comps
+
+    def _component_containing(self, t: float, obstacles):
+        comps = self._free_components(obstacles)
+        for a, b in comps:
+            if a - 1e-7 <= t <= b + 1e-7:
+                return a, b
+        return None
+
+    def _clamp_new_selection(self, anchor: float, t: float, obstacles):
+        """Free portion of the drag [anchor, t] that does not overlap any annotation.
+
+        If the drag starts in free space, the selection is restricted to the free
+        interval containing the anchor (dragging past an existing annotation stops at
+        its border). If the drag starts inside an annotation, the adjacent free
+        interval in the drag direction is used.
+        """
+        comps = self._free_components(obstacles)
+        if not comps:
+            return None
+        dur = max(self.session.duration_s, 0.001)
+
+        def effective(a: float, b: float):
+            lo = a + SEL_GAP_S if a > 1e-9 else a
+            hi = b - SEL_GAP_S if b < dur - 1e-9 else b
+            return lo, hi
+
+        for a, b in comps:
+            if a - 1e-7 <= anchor <= b + 1e-7:
+                ea, eb = effective(a, b)
+                lo = max(ea, min(anchor, t))
+                hi = min(eb, max(anchor, t))
+                return (lo, hi) if hi > lo + 1e-9 else None
+        if t > anchor:
+            for a, b in comps:
+                if a >= anchor - 1e-7:
+                    ea, eb = effective(a, b)
+                    lo, hi = ea, min(eb, t)
+                    return (lo, hi) if hi > lo + 1e-9 else None
+            return None
+        if t < anchor:
+            for a, b in reversed(comps):
+                if b <= anchor + 1e-7:
+                    ea, eb = effective(a, b)
+                    lo, hi = max(ea, t), eb
+                    return (lo, hi) if hi > lo + 1e-9 else None
+            return None
+        return None
+
     def _on_ann_press(self, event) -> None:
         if self.session is None or not self.ann_axes:
             return
@@ -1837,6 +1927,7 @@ class HostApp(ctk.CTk):
         drag = {
             "mode": "new", "t0": t, "press_px": event.x, "press_y": event.y,
             "moved": False, "duration": dur, "snapshot": self._snapshot(),
+            "created_selection": False,
         }
         if self.sel_range is not None:
             s, e = self.sel_range
@@ -1884,8 +1975,11 @@ class HostApp(ctk.CTk):
         if mode in ("new", "resize_start", "resize_end"):
             t = self._snap_to_event(t, event.inaxes)
         if mode == "new":
-            s = max(0.0, min(dur, min(drag["t0"], t)))
-            e = max(0.0, min(dur, max(drag["t0"], t)))
+            obstacles = self._annotation_obstacles()
+            clamped = self._clamp_new_selection(drag["t0"], t, obstacles)
+            if clamped is None:
+                return
+            s, e = clamped
             if e - s < min_len:
                 return
             if self.selected_ann_index is not None:
@@ -1895,17 +1989,35 @@ class HostApp(ctk.CTk):
                 self.ent_note.delete(0, "end")
                 self._apply_chip_styles()
             self.sel_range = (s, e)
+            drag["created_selection"] = True
         elif mode == "resize_start":
             s, e = drag["orig_start"], drag["orig_end"]
-            s = max(0.0, min(e - min_len, t))
+            comp = self._component_containing(e, self._annotation_obstacles(self.selected_ann_index))
+            low = 0.0
+            if comp is not None:
+                low = comp[0] + SEL_GAP_S if comp[0] > 1e-9 else comp[0]
+            s = max(low, min(e - min_len, t))
             self.sel_range = (s, e)
         elif mode == "resize_end":
             s, e = drag["orig_start"], drag["orig_end"]
-            e = min(dur, max(s + min_len, t))
+            comp = self._component_containing(s, self._annotation_obstacles(self.selected_ann_index))
+            high = dur
+            if comp is not None:
+                high = comp[1] - SEL_GAP_S if comp[1] < dur - 1e-9 else comp[1]
+            e = min(high, max(s + min_len, t))
             self.sel_range = (s, e)
         elif mode == "move":
-            width = drag["orig_end"] - drag["orig_start"]
-            ns = max(0.0, min(dur - width, drag["orig_start"] + (t - drag["t0"])))
+            s0, e0 = drag["orig_start"], drag["orig_end"]
+            width = e0 - s0
+            comp = self._component_containing((s0 + e0) / 2.0, self._annotation_obstacles(self.selected_ann_index))
+            if comp is not None:
+                low = comp[0] + SEL_GAP_S if comp[0] > 1e-9 else comp[0]
+                high = comp[1] - SEL_GAP_S if comp[1] < dur - 1e-9 else comp[1]
+            else:
+                low, high = 0.0, dur
+            ns = s0
+            if high - width >= low:
+                ns = max(low, min(high - width, s0 + (t - drag["t0"])))
             self.sel_range = (ns, ns + width)
         self._sync_entries_from_selection()
         self._update_selection_label()
@@ -1947,6 +2059,9 @@ class HostApp(ctk.CTk):
             return
 
         # finished a real drag
+        if mode == "new" and not drag.get("created_selection"):
+            self._render_annotation_plot()
+            return
         if self.sel_range is None:
             self._render_annotation_plot()
             return
