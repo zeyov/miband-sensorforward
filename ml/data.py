@@ -24,10 +24,10 @@ NUM_CLASSES = len(CLASS_NAMES)
 OTHER_LABEL = "其他"
 OTHER_INDEX = CLASS_NAMES.index(OTHER_LABEL)
 CLASS_COLORS: Dict[str, str] = {
-    "静止": "#DB2777",
-    "其他": "#64748B",
-    "顺时针": "#059669",
-    "逆时针": "#7C3AED",
+    "静止": "#F472B6",
+    "其他": "#FBBF24",
+    "顺时针": "#34D399",
+    "逆时针": "#A78BFA",
 }
 
 SAMPLE_RATE_HZ = 25.0

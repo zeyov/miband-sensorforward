@@ -584,34 +584,37 @@ class HostApp(ctk.CTk):
         ring_area = ctk.CTkFrame(self.card_action, fg_color="transparent")
         ring_area.pack(fill="x", padx=8, pady=(2, 8))
         ring_area.grid_columnconfigure(0, weight=1)
-        ring_area.grid_columnconfigure(2, weight=1)
-        ring_px = max(90, int(round(112 * self.ui_scale)))
+
+        # Left: category list (color dot + label + percent)
+        list_frame = ctk.CTkFrame(ring_area, fg_color="transparent")
+        list_frame.grid(row=0, column=0, sticky="w", padx=(8, 6), pady=10)
+        self.action_legend: dict = {}
+        for name in self.action_classes:
+            color = self.action_colors.get(name, C_MUTED)
+            row = ctk.CTkFrame(list_frame, fg_color="transparent")
+            row.pack(fill="x", pady=2)
+            ctk.CTkLabel(
+                row, text="●", font=self.f_tiny, text_color=color, width=12, anchor="w",
+            ).pack(side="left")
+            ctk.CTkLabel(
+                row, text=name, font=self.f_small, text_color=C_SECONDARY_TEXT,
+                width=56, anchor="w",
+            ).pack(side="left", padx=(2, 0))
+            pct = ctk.CTkLabel(
+                row, text="0%", font=self.f_ring, text_color=C_TEXT, width=36, anchor="e",
+            )
+            pct.pack(side="right")
+            self.action_legend[name] = {"pct": pct, "color": color}
+
+        # Right: one multi-segment ring, centered current action + confidence
+        ring_px = max(94, int(round(116 * self.ui_scale)))
         ring_w = max(8, int(round(11 * self.ui_scale)))
         self.donut = DonutGauge(
             ring_area, size=ring_px, ring_width=ring_w, bg=C_PANEL_ALT, track=C_PILL,
             name_font=self.f_donut_name, conf_font=self.f_donut_conf,
             segments=len(self.action_classes),
         )
-        self.donut.grid(row=0, column=1, rowspan=3, padx=2, pady=2)
-        self.action_legend: dict = {}
-        legend_slots = [(0, 0, "e"), (0, 2, "w"), (2, 0, "e"), (2, 2, "w")]
-        for i, name in enumerate(self.action_classes):
-            row, col, sticky = legend_slots[i % len(legend_slots)]
-            color = self.action_colors.get(name, C_MUTED)
-            box = ctk.CTkFrame(ring_area, fg_color="transparent")
-            box.grid(
-                row=row, column=col, sticky=sticky,
-                padx=((0, 4) if col == 0 else (4, 0)),
-                pady=((6, 0) if row == 0 else (0, 6)),
-            )
-            ctk.CTkLabel(
-                box, text=name, font=self.f_tiny, text_color=color, anchor=sticky,
-            ).pack(anchor=sticky)
-            pct = ctk.CTkLabel(
-                box, text="0%", font=self.f_ring, text_color=C_MUTED, anchor=sticky,
-            )
-            pct.pack(anchor=sticky)
-            self.action_legend[name] = {"pct": pct, "color": color}
+        self.donut.grid(row=0, column=1, sticky="e", padx=(0, 8), pady=2)
         self.card_action.pack_forget()
         self._action_card_visible = False
 
@@ -1169,9 +1172,8 @@ class HostApp(ctk.CTk):
             label_idx = int(pred.label_index) if 0 <= int(pred.label_index) < n else 0
             if total > 0 and n:
                 label_idx = int(max(range(n), key=lambda i: probs[i]))
-            color = self.action_colors.get(pred.label, C_TEXT)
             self.donut.set_state(
-                probs, colors, pred.label, color, f"{pct_ints[label_idx]}%", True,
+                probs, colors, pred.label, C_TEXT, f"{pct_ints[label_idx]}%", True,
             )
             for i, name in enumerate(self.action_classes):
                 entry = self.action_legend.get(name)

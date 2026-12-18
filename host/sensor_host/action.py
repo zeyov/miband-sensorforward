@@ -28,10 +28,10 @@ import torch
 
 DEFAULT_ACTION_CLASSES: Tuple[str, ...] = ("静止", "其他", "顺时针", "逆时针")
 DEFAULT_ACTION_COLORS: Dict[str, str] = {
-    "静止": "#DB2777",
-    "其他": "#64748B",
-    "顺时针": "#059669",
-    "逆时针": "#7C3AED",
+    "静止": "#F472B6",
+    "其他": "#FBBF24",
+    "顺时针": "#34D399",
+    "逆时针": "#A78BFA",
 }
 MODEL_FORMAT_PREFIX = "sensor-forward-action"
 
