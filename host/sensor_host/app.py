@@ -47,7 +47,7 @@ from .config import (  # noqa: E402
 from . import firewall  # noqa: E402
 from .action import (  # noqa: E402
     DEFAULT_ACTION_CLASSES, DEFAULT_ACTION_COLORS, ActionModel, ActionPrediction,
-    ActionWorker, load_action_model, normalized_percentages,
+    ActionWorker, load_action_model, normalized_percentages, readable_text_color,
 )
 from .labels import LabelStore  # noqa: E402
 from .network_info import format_lan_hint  # noqa: E402
@@ -109,13 +109,6 @@ C_PLOT_SPINE = C["plot_spine"]
 
 MAX_VISIBLE_POINTS = 1800
 DARK_TEXT = "#14213A"
-# Darker same-hue variants of the pastel category colors for readable text.
-ACTION_TEXT_COLORS = {
-    "静止": "#DB2777",
-    "其他": "#D97706",
-    "顺时针": "#059669",
-    "逆时针": "#7C3AED",
-}
 # 1 ms guard band so selections never share a boundary sample with an annotation.
 SEL_GAP_S = 0.001
 
@@ -235,8 +228,10 @@ class HostApp(ctk.CTk):
         else:
             self.action_classes = list(DEFAULT_ACTION_CLASSES)
             self.action_colors = dict(DEFAULT_ACTION_COLORS)
+        # Darker same-hue text colors derived from the configured ring colors,
+        # so any future classes automatically stay readable.
         self.action_text_colors = {
-            name: ACTION_TEXT_COLORS.get(name, self.action_colors.get(name, C_TEXT))
+            name: readable_text_color(self.action_colors.get(name, "#64748B"))
             for name in self.action_classes
         }
 
@@ -599,6 +594,7 @@ class HostApp(ctk.CTk):
         # Left: category list (color dot + label + percent)
         list_frame = ctk.CTkFrame(ring_area, fg_color="transparent")
         list_frame.grid(row=0, column=0, sticky="w", padx=(8, 6), pady=10)
+        name_width = max(48, min(120, 12 * max((len(str(n)) for n in self.action_classes), default=2)))
         self.action_legend: dict = {}
         for name in self.action_classes:
             color = self.action_colors.get(name, C_MUTED)
@@ -610,7 +606,7 @@ class HostApp(ctk.CTk):
             ).pack(side="left")
             ctk.CTkLabel(
                 row, text=name, font=self.f_small, text_color=text_color,
-                width=56, anchor="w",
+                width=name_width, anchor="w",
             ).pack(side="left", padx=(2, 0))
             pct = ctk.CTkLabel(
                 row, text="0%", font=self.f_mono, text_color=text_color, width=36, anchor="e",

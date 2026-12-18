@@ -26,14 +26,85 @@ from typing import Deque, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 import torch
 
-DEFAULT_ACTION_CLASSES: Tuple[str, ...] = ("静止", "其他", "顺时针", "逆时针")
+DEFAULT_ACTION_CLASSES: Tuple[str, ...] = ("静止", "其他")
+# Light dopamine palette for classes that have no explicit color in config.
+ACTION_COLOR_PALETTE: Tuple[str, ...] = (
+    "#F472B6", "#FBBF24", "#34D399", "#A78BFA", "#60A5FA", "#FB923C",
+    "#2DD4BF", "#F87171", "#818CF8", "#FACC15", "#4ADE80", "#C084FC",
+)
 DEFAULT_ACTION_COLORS: Dict[str, str] = {
-    "静止": "#F472B6",
-    "其他": "#FBBF24",
-    "顺时针": "#34D399",
-    "逆时针": "#A78BFA",
+    "静止": ACTION_COLOR_PALETTE[0],
+    "其他": ACTION_COLOR_PALETTE[1],
 }
 MODEL_FORMAT_PREFIX = "sensor-forward-action"
+
+
+def assign_class_colors(classes: Sequence[str], configured: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    """Keep configured colors and fill missing classes from the palette."""
+    configured = dict(configured or {})
+    result: Dict[str, str] = {}
+    used = set()
+    for name in classes:
+        color = configured.get(name)
+        if isinstance(color, str) and color.strip():
+            result[name] = color
+            used.add(color.strip().upper())
+    palette_idx = 0
+    for name in classes:
+        if name in result:
+            continue
+        while palette_idx < len(ACTION_COLOR_PALETTE) and ACTION_COLOR_PALETTE[palette_idx].upper() in used:
+            palette_idx += 1
+        color = ACTION_COLOR_PALETTE[palette_idx % len(ACTION_COLOR_PALETTE)]
+        result[name] = color
+        used.add(color.upper())
+        palette_idx += 1
+    return result
+
+
+def _hex_to_rgb(color: str) -> Tuple[int, int, int]:
+    h = color.strip().lstrip("#")
+    if len(h) == 3:
+        h = "".join(ch * 2 for ch in h)
+    if len(h) != 6:
+        return 100, 116, 139
+    try:
+        return int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+    except ValueError:
+        return 100, 116, 139
+
+
+def _rgb_to_hex(rgb: Sequence[float]) -> str:
+    return "#" + "".join(f"{max(0, min(255, int(round(v)))):02X}" for v in rgb)
+
+
+def _luminance(rgb: Sequence[float]) -> float:
+    def lin(c: float) -> float:
+        c = c / 255.0
+        return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+    r, g, b = rgb
+    return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
+
+
+def contrast_ratio(fg: str, bg: str) -> float:
+    l1, l2 = _luminance(_hex_to_rgb(fg)), _luminance(_hex_to_rgb(bg))
+    hi, lo = max(l1, l2), min(l1, l2)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+def readable_text_color(color: str, background: str = "#F5F9FE", min_contrast: float = 3.5) -> str:
+    """Darken a category color just enough to stay readable on the light panel."""
+    rgb = list(_hex_to_rgb(color))
+    bg_rgb = _hex_to_rgb(background)
+    bg_lum = _luminance(bg_rgb)
+    for step in range(0, 101):
+        factor = 1.0 - step * 0.01
+        candidate = [v * factor for v in rgb]
+        lum = _luminance(candidate)
+        contrast = (max(lum, bg_lum) + 0.05) / (min(lum, bg_lum) + 0.05)
+        if contrast >= min_contrast:
+            return _rgb_to_hex(candidate)
+    return "#14213A"
 
 
 def normalized_percentages(probs: Sequence[float]) -> List[int]:
@@ -65,35 +136,44 @@ class ActionModel:
         config = json.loads(config_path.read_text(encoding="utf-8"))
         if not str(config.get("format", "")).startswith(MODEL_FORMAT_PREFIX):
             raise ValueError(f"不支持的模型格式: {config.get('format')}")
-        folds = list(config.get("folds", []))
-        if not folds:
-            raise ValueError("模型配置中没有折模型")
         self.config = config
-        self.classes: Tuple[str, ...] = tuple(config["classes"])
-        colors = dict(DEFAULT_ACTION_COLORS)
-        colors.update(dict(config.get("colors", {})))
-        self.colors: Dict[str, str] = {name: colors.get(name, "#64748B") for name in self.classes}
+        self.classes: Tuple[str, ...] = tuple(str(c) for c in config["classes"])
+        if not self.classes:
+            raise ValueError("模型配置中没有类别")
+        self.colors: Dict[str, str] = assign_class_colors(self.classes, config.get("colors"))
         self.sample_rate_hz = float(config["sample_rate_hz"])
         self.dt_s = float(config["dt_s"])
         self.window_frames = int(config["window_frames"])
         self.gap_threshold_s = float(config["gap_threshold_s"])
         self.label_overlap_threshold = float(config["label_overlap_threshold"])
-        self.fold_indices: List[int] = []
+
+        # v2 config stores one selected model_file; legacy configs list folds.
+        model_files: List[str] = []
+        fold_indices: List[int] = []
+        if config.get("model_file"):
+            model_files.append(str(config["model_file"]))
+        else:
+            folds = list(config.get("folds", []))
+            for i, fold in enumerate(folds):
+                model_files.append(str(fold["file"]))
+                fold_indices.append(int(fold.get("index", i)))
+        if not model_files:
+            raise ValueError("模型配置中没有 model_file 或 folds")
+        self.model_files: List[str] = model_files
+        self.fold_indices: List[int] = fold_indices
         self.models: List[torch.jit.ScriptModule] = []
         # Tiny per-frame inference is much faster without intra-op threads.
         try:
             torch.set_num_threads(1)
         except Exception:
             pass
-        for fold in folds:
-            file_name = str(fold["file"])
+        for file_name in model_files:
             path = self.model_dir / file_name
             if not path.exists():
-                raise FileNotFoundError(f"未找到折模型: {path}")
+                raise FileNotFoundError(f"未找到模型文件: {path}")
             model = torch.jit.load(str(path), map_location="cpu")
             model.eval()
             self.models.append(model)
-            self.fold_indices.append(int(fold.get("index", len(self.fold_indices))))
 
     @torch.inference_mode()
     def predict_proba(self, raw_windows: np.ndarray, batch_size: int = 512) -> np.ndarray:
@@ -365,6 +445,10 @@ __all__ = [
     "StreamingWindowEncoder",
     "load_action_model",
     "normalized_percentages",
+    "assign_class_colors",
+    "contrast_ratio",
+    "readable_text_color",
     "DEFAULT_ACTION_CLASSES",
     "DEFAULT_ACTION_COLORS",
+    "ACTION_COLOR_PALETTE",
 ]

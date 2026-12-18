@@ -1,34 +1,38 @@
 """Data loading, resampling, and causal window slicing for action recognition.
 
-Pipeline (kept consistent with the future live host integration):
+Classes are discovered from the annotations at data-loading time (or supplied
+by the caller), so adding new action labels requires no code changes here.
+
+Pipeline:
 
 1. Read raw host/phone CSV rows: device_time_ms, seq, x_g, y_g, z_g, ...
-2. Build a per-raw-sample label array from annotations.csv; gaps are ``其他``.
+2. Build a per-raw-sample label-name array from annotations.csv; gaps are
+   ``其他``.
 3. Resample the three axes to a uniform 25 Hz grid (40 ms), add |a| and a
-   missing/gap flag, and align labels by nearest raw sample.
-4. Slice causal windows: window ends at frame ``e`` and covers
+   missing/gap flag, and align label names by nearest raw sample.
+4. Encode label names into indices for the discovered class order and slice
+   causal windows: window ends at frame ``e`` and covers
    ``frames[e - W + 1 : e + 1]`` only (no future samples).
    Window label = dominant class if its share is >= 60%, else ambiguous (-1).
 """
 from __future__ import annotations
 
 import csv
+import json
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-CLASS_NAMES: Tuple[str, ...] = ("静止", "其他", "顺时针", "逆时针")
-NUM_CLASSES = len(CLASS_NAMES)
 OTHER_LABEL = "其他"
-OTHER_INDEX = CLASS_NAMES.index(OTHER_LABEL)
-CLASS_COLORS: Dict[str, str] = {
-    "静止": "#F472B6",
-    "其他": "#FBBF24",
-    "顺时针": "#34D399",
-    "逆时针": "#A78BFA",
-}
+# Default order used only when no labels.json/config order is supplied.
+DEFAULT_PREFERRED_ORDER: Tuple[str, ...] = ("静止", OTHER_LABEL)
+# Light dopamine palette assigned to classes by their index in the class list.
+CLASS_COLOR_PALETTE: Tuple[str, ...] = (
+    "#F472B6", "#FBBF24", "#34D399", "#A78BFA", "#60A5FA", "#FB923C",
+    "#2DD4BF", "#F87171", "#818CF8", "#FACC15", "#4ADE80", "#C084FC",
+)
 
 SAMPLE_RATE_HZ = 25.0
 DT_S = 1.0 / SAMPLE_RATE_HZ
@@ -50,7 +54,7 @@ class ResampledSession:
     raw_sample_count: int
     grid_t: np.ndarray               # relative seconds, 0, 0.04, 0.08, ...
     raw_features: np.ndarray         # float32 [5, T]: x, y, z, |a|, gap
-    frame_labels: np.ndarray         # int64 [T], index into CLASS_NAMES
+    frame_label_names: np.ndarray    # object/str [T], label name per frame
 
 
 @dataclass
@@ -123,16 +127,15 @@ def read_raw_csv(path: Path) -> Tuple[np.ndarray, np.ndarray]:
     return t_arr, xyz
 
 
-def read_raw_labels(raw_time_ms: np.ndarray, annotations_path: Optional[Path]) -> np.ndarray:
-    """Build a per-raw-sample label index array; unannotated samples are 其他."""
+def read_raw_label_names(raw_time_ms: np.ndarray, annotations_path: Optional[Path]) -> np.ndarray:
+    """Build a per-raw-sample label-name array; unannotated samples are 其他."""
     raw = np.asarray(raw_time_ms, dtype=np.int64)
-    labels = np.full(raw.size, OTHER_INDEX, dtype=np.int64)
+    labels = np.full(raw.size, OTHER_LABEL, dtype=object)
     if annotations_path is None:
         return labels
     path = Path(annotations_path)
     if not path.exists():
         return labels
-    name_to_idx = {name: i for i, name in enumerate(CLASS_NAMES)}
     with open(path, "r", encoding="utf-8-sig", newline="") as fh:
         reader = csv.DictReader(fh)
         for row in reader:
@@ -141,7 +144,6 @@ def read_raw_labels(raw_time_ms: np.ndarray, annotations_path: Optional[Path]) -
             label = (row.get("label") or "").strip()
             if not label:
                 continue
-            idx = name_to_idx.get(label, OTHER_INDEX)
             lo: Optional[int] = None
             length: Optional[int] = None
             try:
@@ -162,8 +164,32 @@ def read_raw_labels(raw_time_ms: np.ndarray, annotations_path: Optional[Path]) -
             lo = max(0, min(raw.size, lo))
             hi = max(lo, min(raw.size, lo + length))
             if hi > lo:
-                labels[lo:hi] = idx
+                labels[lo:hi] = label
     return labels
+
+
+def read_labels_config(path: Optional[Path]) -> List[str]:
+    """Read label order from a host-style labels.json; returns [] on failure."""
+    if path is None:
+        return []
+    path = Path(path)
+    if not path.exists():
+        return []
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    raw = data.get("labels") if isinstance(data, dict) else data
+    names: List[str] = []
+    if isinstance(raw, list):
+        for item in raw:
+            if isinstance(item, dict):
+                name = str(item.get("name") or "").strip()
+            else:
+                name = str(item or "").strip()
+            if name and name not in names:
+                names.append(name)
+    return names
 
 
 # ---------------------------------------------------------------------------
@@ -173,21 +199,23 @@ def read_raw_labels(raw_time_ms: np.ndarray, annotations_path: Optional[Path]) -
 def resample_signal(
     raw_time_ms: np.ndarray,
     xyz: np.ndarray,
-    raw_labels: np.ndarray,
+    raw_labels,
     sample_rate_hz: float = SAMPLE_RATE_HZ,
     gap_threshold_s: float = GAP_THRESHOLD_S,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Resample axes to a uniform grid and align labels.
 
-    Returns (grid_t seconds, features [5, T] float32, frame_labels [T] int64).
+    ``raw_labels`` may be label-name strings (for training) or integer class
+    indices; the original dtype/values are preserved in ``frame_labels``.
+    Returns (grid_t seconds, features [5, T] float32, frame_labels [T]).
     Feature channels: x, y, z, |a|, gap flag.
     """
     t_ms = np.asarray(raw_time_ms, dtype=np.int64)
     xyz = np.asarray(xyz, dtype=np.float64)
-    raw_labels = np.asarray(raw_labels, dtype=np.int64)
+    label_arr = np.asarray(raw_labels)
     if t_ms.ndim != 1 or t_ms.size < 2 or xyz.shape != (3, t_ms.size):
         raise ValueError("原始样本不足或数组形状不匹配")
-    if raw_labels.shape != (t_ms.size,):
+    if label_arr.shape != (t_ms.size,):
         raise ValueError("标签数组长度与原始样本数不一致")
 
     dt = 1.0 / float(sample_rate_hz)
@@ -215,7 +243,7 @@ def resample_signal(
     left = np.clip(pos - 1, 0, t_s.size - 1)
     use_left = np.abs(grid_t - t_s[left]) <= np.abs(grid_t - t_s[right])
     nearest = np.where(use_left, left, right)
-    frame_labels = raw_labels[nearest].astype(np.int64)
+    frame_labels = label_arr[nearest]
 
     features = np.stack([x, y, z, mag, gap], axis=0).astype(np.float32)
     return grid_t, features, frame_labels
@@ -233,7 +261,7 @@ def load_session(path: Path, sample_rate_hz: float = SAMPLE_RATE_HZ) -> Resample
         ann_path = path.with_name(path.stem + "_annotations.csv")
         name = path.stem
     raw_time_ms, xyz = read_raw_csv(csv_path)
-    raw_labels = read_raw_labels(raw_time_ms, ann_path)
+    raw_labels = read_raw_label_names(raw_time_ms, ann_path)
     grid_t, features, frame_labels = resample_signal(
         raw_time_ms, xyz, raw_labels, sample_rate_hz=sample_rate_hz
     )
@@ -244,7 +272,7 @@ def load_session(path: Path, sample_rate_hz: float = SAMPLE_RATE_HZ) -> Resample
         raw_sample_count=int(raw_time_ms.size),
         grid_t=grid_t,
         raw_features=features,
-        frame_labels=frame_labels,
+        frame_label_names=np.asarray(frame_labels, dtype=object),
     )
 
 
@@ -254,6 +282,62 @@ def discover_sessions(data_dir: Path) -> List[Path]:
     if not data_dir.is_dir():
         return []
     return sorted(p for p in data_dir.iterdir() if p.is_dir() and (p / "raw.csv").exists())
+
+
+# ---------------------------------------------------------------------------
+# Classes, colors and label encoding
+# ---------------------------------------------------------------------------
+
+def discover_classes(
+    sessions: Iterable[ResampledSession],
+    preferred_order: Optional[Sequence[str]] = None,
+) -> Tuple[str, ...]:
+    """Collect label names from sessions; keep preferred order first.
+
+    其他 is always included (appended last if not listed) so unannotated
+    background windows always have a class. Any label seen in the data but
+    absent from preferred_order is appended in sorted order.
+    """
+    present = {OTHER_LABEL}
+    for session in sessions:
+        for name in np.unique(session.frame_label_names):
+            text = str(name).strip()
+            if text:
+                present.add(text)
+    ordered: List[str] = []
+    for name in preferred_order or ():
+        text = str(name).strip()
+        if text in present and text not in ordered:
+            ordered.append(text)
+    for name in sorted(present - set(ordered)):
+        ordered.append(name)
+    if OTHER_LABEL in ordered:
+        ordered.remove(OTHER_LABEL)
+        ordered.append(OTHER_LABEL)
+    return tuple(ordered)
+
+
+def colors_for_classes(classes: Sequence[str]) -> Dict[str, str]:
+    """Assign distinct light dopamine colors by class index."""
+    return {
+        str(name): CLASS_COLOR_PALETTE[i % len(CLASS_COLOR_PALETTE)]
+        for i, name in enumerate(classes)
+    }
+
+
+def encode_labels(frame_label_names, classes: Sequence[str]) -> np.ndarray:
+    """Convert label names into class indices."""
+    index = {str(name): i for i, name in enumerate(classes)}
+    arr = np.asarray(frame_label_names)
+    out = np.empty(arr.shape, dtype=np.int64)
+    flat_in = arr.reshape(-1)
+    flat_out = out.reshape(-1)
+    for i, name in enumerate(flat_in):
+        key = str(name).strip()
+        if key not in index:
+            raise ValueError(f"标签 `{key}` 不在类别列表 {list(classes)} 中")
+        flat_out[i] = index[key]
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -292,6 +376,7 @@ def slice_windows(
     window_frames: int = WINDOW_FRAMES,
     stride_frames: int = STRIDE_FRAMES,
     overlap_threshold: float = LABEL_OVERLAP_THRESHOLD,
+    num_classes: Optional[int] = None,
 ) -> WindowSet:
     """Slice causal windows ending at each sampled frame.
 
@@ -305,6 +390,9 @@ def slice_windows(
         raise ValueError("features 需为 [C, T]，labels 需为 [T]")
     if window_frames < 1 or stride_frames < 1:
         raise ValueError("window_frames 和 stride_frames 必须为正")
+    if num_classes is None:
+        num_classes = int(labs.max()) + 1 if labs.size else 1
+    num_classes = max(1, int(num_classes))
     n_frames = int(labs.size)
     c = int(feats.shape[0])
     if n_frames < window_frames:
@@ -323,7 +411,7 @@ def slice_windows(
         start = int(e) - window_frames + 1
         stop = int(e) + 1
         windows[j] = feats[:, start:stop]
-        counts = np.bincount(labs[start:stop], minlength=NUM_CLASSES)
+        counts = np.bincount(labs[start:stop], minlength=num_classes)
         top = int(np.argmax(counts))
         share = float(counts[top]) / float(window_frames)
         purities[j] = share
@@ -332,18 +420,18 @@ def slice_windows(
     return WindowSet(windows=windows, targets=targets, ends=ends, purities=purities)
 
 
-def window_class_counts(targets: np.ndarray) -> np.ndarray:
+def window_class_counts(targets: np.ndarray, num_classes: Optional[int] = None) -> np.ndarray:
     """Counts of non-ambiguous window labels per class."""
     t = np.asarray(targets, dtype=np.int64)
     valid = t[t >= 0]
-    return np.bincount(valid, minlength=NUM_CLASSES).astype(np.int64)
+    n = int(num_classes) if num_classes is not None else (int(valid.max()) + 1 if valid.size else 1)
+    return np.bincount(valid, minlength=n).astype(np.int64)
 
 
 __all__ = [
-    "CLASS_NAMES",
-    "NUM_CLASSES",
-    "CLASS_COLORS",
-    "OTHER_INDEX",
+    "OTHER_LABEL",
+    "DEFAULT_PREFERRED_ORDER",
+    "CLASS_COLOR_PALETTE",
     "SAMPLE_RATE_HZ",
     "DT_S",
     "WINDOW_FRAMES",
@@ -355,10 +443,14 @@ __all__ = [
     "ResampledSession",
     "WindowSet",
     "read_raw_csv",
-    "read_raw_labels",
+    "read_raw_label_names",
+    "read_labels_config",
     "resample_signal",
     "load_session",
     "discover_sessions",
+    "discover_classes",
+    "colors_for_classes",
+    "encode_labels",
     "compute_norm_stats",
     "normalize_features",
     "slice_windows",

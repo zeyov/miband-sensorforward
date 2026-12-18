@@ -17,8 +17,8 @@ for p in (str(HOST_ROOT), str(REPO_ROOT)):
         sys.path.insert(0, p)
 
 from sensor_host.action import (  # noqa: E402
-    DEFAULT_ACTION_CLASSES, ActionModel, ActionWorker, StreamingWindowEncoder,
-    load_action_model, normalized_percentages,
+    ActionModel, ActionWorker, StreamingWindowEncoder, assign_class_colors,
+    contrast_ratio, load_action_model, normalized_percentages, readable_text_color,
 )
 from sensor_host.config import ACTION_MODEL_DIR  # noqa: E402
 from sensor_host.protocol import Sample  # noqa: E402
@@ -124,9 +124,11 @@ class ModelRuntimeTests(unittest.TestCase):
     @unittest.skipUnless((ACTION_MODEL_DIR / "config.json").exists(), "model artifacts not present")
     def test_model_load_and_predict_proba(self) -> None:
         model = ActionModel(ACTION_MODEL_DIR)
-        self.assertEqual(tuple(model.classes), DEFAULT_ACTION_CLASSES)
+        self.assertGreaterEqual(len(model.classes), 2)
         self.assertGreaterEqual(len(model.models), 1)
+        self.assertEqual(len(model.colors), len(model.classes))
         self.assertEqual(model.window_frames, WINDOW_FRAMES)
+        self.assertTrue(model.model_files)
         rng = np.random.default_rng(0)
         windows = rng.normal(size=(3, 5, model.window_frames)).astype(np.float32)
         probs = model.predict_proba(windows)
@@ -138,6 +140,16 @@ class ModelRuntimeTests(unittest.TestCase):
                          (0, len(model.classes)))
         with self.assertRaises(ValueError):
             model.predict_proba(np.zeros((1, 5, model.window_frames - 1), dtype=np.float32))
+
+    def test_dynamic_color_helpers(self) -> None:
+        colors = assign_class_colors(["甲", "乙", "丙"], {"甲": "#123456"})
+        self.assertEqual(colors["甲"], "#123456")
+        self.assertEqual(len(set(colors.values())), 3)
+        # Text color is darkened just enough for readability on the light panel.
+        for color in ("#F472B6", "#FBBF24", "#34D399", "#A78BFA", "#60A5FA"):
+            text = readable_text_color(color)
+            self.assertGreaterEqual(contrast_ratio(text, "#F5F9FE"), 3.49)
+            self.assertLessEqual(contrast_ratio(text, "#F5F9FE"), 3.8)
 
     @unittest.skipUnless((ACTION_MODEL_DIR / "config.json").exists(), "model artifacts not present")
     def test_worker_runs_and_stops(self) -> None:

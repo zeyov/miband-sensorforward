@@ -1,10 +1,12 @@
-"""Load exported action model fold(s) and replay a session for verification.
+"""Load an exported action model and replay a session for verification.
 
 Runtime dependencies: torch (CPU is enough), numpy. No scikit-learn needed.
+Supports both the single-model v2 config (``model_file``) and legacy
+multi-fold configs (``folds``), with arbitrary class lists from config.json.
 
 CLI (from repo root, inside ml/.venv-xpu):
-    python -m ml.infer --session host/data/sessions/<session_id>
-    python -m ml.infer --session host/data/sessions/<session_id> --fold-index 0
+    python -m ml.infer --session host/data/sessions/session_YYYYMMDD-HHMMSS
+    python -m ml.infer --session host/data/sessions/session_YYYYMMDD-HHMMSS --json
 """
 from __future__ import annotations
 
@@ -16,18 +18,10 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import numpy as np
 import torch
 
-from .data import (
-    CLASS_NAMES,
-    LABEL_OVERLAP_THRESHOLD,
-    NUM_CLASSES,
-    ResampledSession,
-    load_session,
-    slice_windows,
-)
+from .data import ResampledSession, encode_labels, load_session, slice_windows
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_MODEL_DIR = REPO_ROOT / "host" / "data" / "models" / "action"
-DEFAULT_DATA_DIR = REPO_ROOT / "host" / "data" / "sessions"
 
 
 def load_config(model_dir: Path) -> Dict[str, object]:
@@ -38,6 +32,8 @@ def load_config(model_dir: Path) -> Dict[str, object]:
     config = json.loads(path.read_text(encoding="utf-8"))
     if not str(config.get("format", "")).startswith("sensor-forward-action"):
         raise ValueError(f"不支持的模型配置格式: {config.get('format')}")
+    if not config.get("classes"):
+        raise ValueError("模型配置中没有类别列表")
     return config
 
 
@@ -63,9 +59,9 @@ def predict_with_models(
         raise ValueError("raw_windows 需为 [M, C, W]")
     m = int(data.shape[0])
     if not models:
-        raise ValueError("没有可用的折模型")
+        raise ValueError("没有可用的模型")
     if m == 0:
-        return np.zeros((0, NUM_CLASSES), dtype=np.float32)
+        return np.zeros((0, 0), dtype=np.float32)
     total: Optional[np.ndarray] = None
     for model in models:
         outs: List[np.ndarray] = []
@@ -75,43 +71,55 @@ def predict_with_models(
             )
             probs = _softmax(model(batch)).numpy().astype(np.float32)
             outs.append(probs)
-        probs_all = np.concatenate(outs, axis=0) if outs else np.zeros((0, 0), dtype=np.float32)
+        probs_all = np.concatenate(outs, axis=0)
         total = probs_all if total is None else total + probs_all
     assert total is not None
     return (total / float(len(models))).astype(np.float32)
 
 
 class ActionEnsemble:
-    """Loaded fold model(s) + preprocessing metadata from config.json."""
+    """Loaded model file(s) + preprocessing metadata from config.json."""
 
     def __init__(self, model_dir: Path, fold_index: Optional[int] = None) -> None:
         self.model_dir = Path(model_dir)
         self.config = load_config(self.model_dir)
-        self.classes: Tuple[str, ...] = tuple(self.config["classes"])
+        self.classes: Tuple[str, ...] = tuple(str(c) for c in self.config["classes"])
         self.colors: Dict[str, str] = dict(self.config.get("colors", {}))
         self.window_frames = int(self.config["window_frames"])
         self.dt_s = float(self.config["dt_s"])
         self.sample_rate_hz = float(self.config["sample_rate_hz"])
         self.gap_threshold_s = float(self.config["gap_threshold_s"])
         self.label_overlap_threshold = float(self.config["label_overlap_threshold"])
-        folds = list(self.config.get("folds", []))
-        if not folds:
-            raise ValueError("模型配置中没有任何折模型")
-        if fold_index is not None:
-            folds = [f for f in folds if int(f.get("index", -1)) == int(fold_index)]
+
+        self.model_files: List[str] = []
+        self.folds: List[Dict[str, object]] = []
+        if self.config.get("model_file"):
+            if fold_index is not None:
+                raise ValueError("当前模型为单模型配置，不支持 --fold-index")
+            self.model_files = [str(self.config["model_file"])]
+        else:
+            folds = list(self.config.get("folds", []))
             if not folds:
-                raise ValueError(f"模型配置中未找到折 {fold_index}")
-        self.folds = folds
+                raise ValueError("模型配置中没有任何模型文件")
+            if fold_index is not None:
+                folds = [f for f in folds if int(f.get("index", -1)) == int(fold_index)]
+                if not folds:
+                    raise ValueError(f"模型配置中未找到折 {fold_index}")
+            self.folds = folds
+            self.model_files = [str(f["file"]) for f in folds]
+
         self.models: List[torch.jit.ScriptModule] = []
-        for fold in folds:
-            path = self.model_dir / str(fold["file"])
+        for file_name in self.model_files:
+            path = self.model_dir / file_name
             if not path.exists():
                 raise FileNotFoundError(f"未找到模型文件: {path}")
             self.models.append(_load_scripted(path))
 
     @property
     def fold_indices(self) -> List[int]:
-        return [int(f.get("index", -1)) for f in self.folds]
+        if self.folds:
+            return [int(f.get("index", -1)) for f in self.folds]
+        return list(range(len(self.model_files)))
 
     def predict_proba(self, raw_windows: np.ndarray) -> np.ndarray:
         if raw_windows.ndim == 2:
@@ -138,7 +146,7 @@ class ActionEnsemble:
 # ---------------------------------------------------------------------------
 
 def compute_replay_metrics(
-    y_true: Sequence[int], y_pred: Sequence[int], class_names: Sequence[str] = CLASS_NAMES
+    y_true: Sequence[int], y_pred: Sequence[int], class_names: Sequence[str]
 ) -> Dict[str, object]:
     t = np.asarray(y_true, dtype=np.int64)
     p = np.asarray(y_pred, dtype=np.int64)
@@ -163,7 +171,7 @@ def compute_replay_metrics(
         precision = tp / (tp + fp) if (tp + fp) > 0 else 0.0
         recall = tp / (tp + fn) if (tp + fn) > 0 else 0.0
         f1 = 2 * precision * recall / (precision + recall) if (precision + recall) > 0 else 0.0
-        per_class[name] = {
+        per_class[str(name)] = {
             "precision": float(precision), "recall": float(recall),
             "f1": float(f1), "support": support,
         }
@@ -178,31 +186,34 @@ def compute_replay_metrics(
     }
 
 
-def replay_session(
-    session_path: Path, ensemble: ActionEnsemble
-) -> Dict[str, object]:
+def replay_session(session_path: Path, ensemble: ActionEnsemble) -> Dict[str, object]:
     """Causal per-frame replay (every 40 ms) of one session through the model."""
     session = load_session(session_path)
+    labels = encode_labels(session.frame_label_names, ensemble.classes)
     ws = slice_windows(
-        session.raw_features, session.frame_labels,
+        session.raw_features, labels,
         window_frames=ensemble.window_frames, stride_frames=1,
         overlap_threshold=ensemble.label_overlap_threshold,
+        num_classes=len(ensemble.classes),
     )
     if len(ws) == 0:
         raise ValueError("会话太短，无法切出完整窗口")
     probs = ensemble.predict_proba(ws.windows)
     pred = np.argmax(probs, axis=1).astype(np.int64)
-    frame_true = session.frame_labels[ws.ends]
+    frame_true = labels[ws.ends]
     eligible = ws.targets >= 0
     return {
         "session": session.name,
         "frames": int(len(ws)),
         "duration_s": float(session.grid_t[-1]),
-        "ensemble_folds": ensemble.fold_indices,
+        "models": ensemble.model_files,
+        "classes": list(ensemble.classes),
         "metrics": {
-            "frame_at_window_end": compute_replay_metrics(frame_true, pred),
+            "frame_at_window_end": compute_replay_metrics(
+                frame_true, pred, ensemble.classes
+            ),
             "frame_window_majority": compute_replay_metrics(
-                ws.targets[eligible], pred[eligible]
+                ws.targets[eligible], pred[eligible], ensemble.classes
             ),
         },
         "frame_ends": ws.ends,
@@ -214,7 +225,7 @@ def replay_session(
 
 def _print_summary(result: Dict[str, object]) -> None:
     print(f"session: {result['session']}  frames={result['frames']}  "
-          f"duration={result['duration_s']:.2f}s  folds={result['ensemble_folds']}")
+          f"duration={result['duration_s']:.2f}s  models={result['models']}")
     for key, label in (
         ("frame_at_window_end", "per-frame vs frame-at-window-end truth"),
         ("frame_window_majority", "per-frame vs trailing-window majority (purity>=60%)"),
@@ -228,12 +239,12 @@ def _print_summary(result: Dict[str, object]) -> None:
 
 
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Replay one session through exported action model")
+    parser = argparse.ArgumentParser(description="Replay one session through an exported action model")
     parser.add_argument("--session", type=Path, required=True,
                         help="会话目录（含 raw.csv/annotations.csv）或 CSV 文件")
     parser.add_argument("--model-dir", type=Path, default=DEFAULT_MODEL_DIR)
     parser.add_argument("--fold-index", type=int, default=None,
-                        help="只用指定折模型；默认使用配置中的全部折模型集成")
+                        help="仅旧版多折配置可用：只用指定折模型")
     parser.add_argument("--json", action="store_true", help="以 JSON 输出指标（不含逐帧数组）")
     return parser.parse_args(argv)
 

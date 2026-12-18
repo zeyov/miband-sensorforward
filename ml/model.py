@@ -8,7 +8,7 @@ from typing import Tuple
 import torch
 import torch.nn as nn
 
-from .data import FEATURE_CHANNELS, NUM_CLASSES
+from .data import FEATURE_CHANNELS
 
 
 class CausalConv1d(nn.Module):
@@ -80,7 +80,7 @@ class ActionTCN(nn.Module):
     def __init__(
         self,
         in_channels: int = len(FEATURE_CHANNELS),
-        num_classes: int = NUM_CLASSES,
+        num_classes: int = 4,
         dropout: float = 0.1,
     ) -> None:
         super().__init__()
