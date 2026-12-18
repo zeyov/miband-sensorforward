@@ -258,7 +258,6 @@ class HostApp(ctk.CTk):
         self.f_donut_name = ctk.CTkFont(family=FONT_UI, size=18, weight="bold")
         self.f_donut_conf = ctk.CTkFont(family="Consolas", size=14, weight="bold")
         self.f_ring = ctk.CTkFont(family="Consolas", size=10, weight="bold")
-        self.f_legend = ctk.CTkFont(family=FONT_UI, size=11, weight="bold")
 
         # ---- core state ----
         SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
@@ -610,11 +609,11 @@ class HostApp(ctk.CTk):
                 row, text="●", font=self.f_tiny, text_color=color, width=12, anchor="w",
             ).pack(side="left")
             ctk.CTkLabel(
-                row, text=name, font=self.f_legend, text_color=text_color,
+                row, text=name, font=self.f_small, text_color=text_color,
                 width=56, anchor="w",
             ).pack(side="left", padx=(2, 0))
             pct = ctk.CTkLabel(
-                row, text="0%", font=self.f_ring, text_color=text_color, width=36, anchor="e",
+                row, text="0%", font=self.f_mono, text_color=text_color, width=36, anchor="e",
             )
             pct.pack(side="right")
             self.action_legend[name] = {"pct": pct, "color": color}
