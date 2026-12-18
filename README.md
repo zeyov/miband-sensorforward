@@ -9,6 +9,7 @@
 | `rpk/` | 手环端 Vela QuickApp（加速度采集，经 `interconnect` 发往手机） |
 | `android/` | 手机端 Android App（Jetpack Compose，实时波形、CSV 记录、TCP/UDP 转发） |
 | `host/` | PC 上位机（Python + CustomTkinter：接收、录制、标注、事件辅助、导出），用法见 `host/README.md` |
+| `ml/` | 动作识别模型（PyTorch 因果 TCN 训练/导出/回放），说明见 `ml/README.md` |
 | `dist/` | 本地构建产物（不入库，发布包见 GitHub Releases） |
 
 ## 下载安装

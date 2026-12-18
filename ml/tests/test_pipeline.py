@@ -1,0 +1,205 @@
+"""Unit tests for resampling, slicing, model causality and TorchScript export."""
+from __future__ import annotations
+
+import tempfile
+import unittest
+from pathlib import Path
+
+import numpy as np
+import torch
+
+from ml.data import (
+    CLASS_NAMES,
+    DT_S,
+    GAP_THRESHOLD_S,
+    LABEL_OVERLAP_THRESHOLD,
+    OTHER_INDEX,
+    STRIDE_FRAMES,
+    WINDOW_FRAMES,
+    compute_norm_stats,
+    normalize_features,
+    read_raw_csv,
+    read_raw_labels,
+    resample_signal,
+    slice_windows,
+)
+from ml.infer import compute_replay_metrics
+from ml.model import ActionTCN, CausalConv1d, RawInputClassifier, count_parameters, export_torchscript
+
+
+class DataPipelineTests(unittest.TestCase):
+    def test_raw_csv_and_labels_other_gap(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            raw_lines = ["# header", "# t,seq,x,y,z,host"]
+            for i in range(30):
+                raw_lines.append(f"{1000 + i * 20},{i},1.0,2.0,3.0,{2000 + i}")
+            (root / "raw.csv").write_text("\n".join(raw_lines) + "\n", encoding="utf-8")
+            ann = (
+                "start_ms,end_ms,start_index,length,label,note\n"
+                "1400,1800,20,10,顺时针,ok\n"
+            )
+            (root / "annotations.csv").write_text(ann, encoding="utf-8-sig")
+            t, xyz = read_raw_csv(root / "raw.csv")
+            self.assertEqual(t.size, 30)
+            self.assertEqual(xyz.shape, (3, 30))
+            labels = read_raw_labels(t, root / "annotations.csv")
+            self.assertEqual(labels.size, 30)
+            self.assertEqual(int(labels[19]), OTHER_INDEX)
+            self.assertTrue(np.all(labels[20:30] == CLASS_NAMES.index("顺时针")))
+            self.assertTrue(np.all(labels[:20] == OTHER_INDEX))
+
+    def test_resample_grid_gap_flag_and_magnitude(self) -> None:
+        # Samples every 20 ms, with a 300 ms hole around 0.5-0.8 s.
+        t_ms = [0]
+        for k in range(1, 51):
+            if 500 <= k * 20 < 800:
+                continue
+            t_ms.append(k * 20)
+        t_arr = np.asarray(t_ms, dtype=np.int64)
+        n = t_arr.size
+        # x = seconds, y = 0, z = 9.8 -> magnitude should stay constant.
+        xyz = np.stack([t_arr / 1000.0, np.zeros(n), np.full(n, 9.8)], axis=0)
+        labels = np.full(n, OTHER_INDEX, dtype=np.int64)
+        labels[12:18] = CLASS_NAMES.index("顺时针")
+        grid_t, features, frame_labels = resample_signal(t_arr, xyz, labels)
+        self.assertAlmostEqual(float(grid_t[1] - grid_t[0]), DT_S, places=9)
+        self.assertEqual(features.shape, (5, grid_t.size))
+        self.assertEqual(frame_labels.shape, (grid_t.size,))
+        np.testing.assert_allclose(
+            features[3], np.sqrt(features[0] ** 2 + 9.8 ** 2), atol=1e-4
+        )
+        np.testing.assert_allclose(features[1], 0.0, atol=1e-6)
+        np.testing.assert_allclose(features[0], grid_t, atol=1e-5)
+        # Some grid frames inside the 300 ms hole must be marked as gap.
+        gap_times = grid_t[features[4] > 0.5]
+        self.assertTrue(gap_times.size > 0)
+        self.assertTrue(np.any((gap_times > 0.55) & (gap_times < 0.75)))
+        self.assertTrue(np.all(features[4][(grid_t < 0.4) | (grid_t > 0.9)] < 0.5))
+        self.assertTrue(np.all(features[4] >= 0.0))
+
+    def test_slice_windows_causal_overlap_threshold(self) -> None:
+        t = 30
+        features = np.zeros((5, t), dtype=np.float32)
+        for i in range(t):
+            features[:, i] = i  # identify frame index
+        labels = np.zeros(t, dtype=np.int64)
+        labels[10:20] = 2       # 顺时针
+        # end=19: window 0..19 -> 10 顺时针 / 10 静止 = 50% -> ambiguous
+        # end=24: window 5..24 -> 10 顺时针 / 10 静止? indices 5..9 (5) + 10..19 (10) + 20..24 (5) -> 50 too
+        # make labels 20..24 class 2 to get 15/20 = 75% for end=24
+        labels[20:] = 2
+        ws = slice_windows(features, labels, window_frames=20, stride_frames=5)
+        self.assertEqual(ws.ends.tolist(), [19, 24, 29])
+        self.assertEqual(len(ws), 3)
+        self.assertEqual(int(ws.targets[0]), -1)       # 50% < 60%
+        self.assertAlmostEqual(float(ws.purities[0]), 0.5)
+        self.assertEqual(int(ws.targets[1]), 2)        # 15/20 = 75%
+        self.assertAlmostEqual(float(ws.purities[1]), 0.75)
+        self.assertEqual(int(ws.targets[2]), 2)        # 20/20 = 100%
+        self.assertAlmostEqual(float(ws.purities[2]), 1.0)
+        # Causal window ends at the sampled end frame and uses past frames only.
+        for j, end in enumerate(ws.ends):
+            np.testing.assert_array_equal(ws.windows[j, 0], np.arange(end - 19, end + 1))
+            self.assertEqual(int(ws.windows[j, 0, -1]), int(end))
+        # Adjacent training windows overlap 15/20 = 75%.
+        self.assertEqual(WINDOW_FRAMES, 20)
+        self.assertEqual(STRIDE_FRAMES, 5)
+        self.assertAlmostEqual(LABEL_OVERLAP_THRESHOLD, 0.60)
+        self.assertAlmostEqual(GAP_THRESHOLD_S, 0.15)
+
+    def test_label_share_exactly_60_percent_is_accepted(self) -> None:
+        features = np.zeros((5, 20), dtype=np.float32)
+        labels = np.zeros(20, dtype=np.int64)
+        labels[:12] = 1  # 12/20 = 60% 其他
+        ws = slice_windows(features, labels, window_frames=20, stride_frames=1)
+        self.assertEqual(len(ws), 1)
+        self.assertAlmostEqual(float(ws.purities[0]), 0.6)
+        self.assertEqual(int(ws.targets[0]), 1)
+
+    def test_normalization_stats_and_gap_channel_untouched(self) -> None:
+        class S:
+            def __init__(self, arr):
+                self.raw_features = arr
+
+        a = np.ones((5, 10), dtype=np.float32)
+        a[0] = np.arange(10, dtype=np.float32)
+        a[4] = np.array([0, 1] * 5, dtype=np.float32)
+        b = np.full((5, 10), 2.0, dtype=np.float32)
+        mean, std = compute_norm_stats([S(a), S(b)])
+        self.assertEqual(mean.shape, (4,))
+        self.assertEqual(std.shape, (4,))
+        self.assertTrue(np.all(std > 0))
+        norm = normalize_features(a, mean, std)
+        self.assertTrue(np.allclose(norm[4], a[4]))
+        out = normalize_features(a, np.zeros(4), np.ones(4))
+        np.testing.assert_allclose(out[:4], a[:4])
+        self.assertTrue(np.allclose(out[4], a[4]))
+
+
+class ModelTests(unittest.TestCase):
+    def test_causal_conv_ignores_future_frames(self) -> None:
+        torch.manual_seed(0)
+        conv = CausalConv1d(3, 4, kernel_size=5, dilation=2)
+        conv.eval()
+        x = torch.randn(2, 3, 20)
+        y = conv(x)
+        self.assertEqual(tuple(y.shape), (2, 4, 20))
+        x2 = x.clone()
+        x2[:, :, 10:] += 100.0
+        y2 = conv(x2)
+        self.assertTrue(torch.allclose(y[:, :, :10], y2[:, :, :10], atol=1e-5))
+
+    def test_model_forward_export_parity(self) -> None:
+        torch.manual_seed(0)
+        model = ActionTCN(in_channels=5, num_classes=4, dropout=0.2)
+        n_params = count_parameters(model)
+        self.assertGreater(n_params, 5000)
+        self.assertLess(n_params, 100000)
+        model.eval()
+        x = torch.randn(3, 5, WINDOW_FRAMES)
+        norm = torch.randn(3, 5, WINDOW_FRAMES)
+        logits = model(norm)
+        self.assertEqual(tuple(logits.shape), (3, 4))
+
+        mean = np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float32)
+        std = np.array([0.5, 0.6, 0.7, 0.8], dtype=np.float32)
+        # x's first 4 channels are raw values; build expected normalized input.
+        raw = x.clone()
+        expected_norm = raw.clone()
+        expected_norm[:, :4, :] = (raw[:, :4, :] - torch.tensor(mean).view(1, 4, 1)) / torch.tensor(std).view(1, 4, 1)
+        with torch.no_grad():
+            expected = model(expected_norm)
+            wrapper_logits = RawInputClassifier(model, mean, std)(raw)
+        self.assertTrue(torch.allclose(expected, wrapper_logits, atol=1e-6))
+
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "fold_0.pt"
+            export_torchscript(model, mean, std, path)
+            loaded = torch.jit.load(str(path), map_location="cpu")
+            loaded.eval()
+            with torch.inference_mode():
+                got = loaded(raw)
+            self.assertTrue(torch.allclose(got, expected, atol=1e-5))
+            # Scripted model accepts arbitrary batch sizes and raw features.
+            with torch.inference_mode():
+                single = loaded(raw[:1])
+                many = loaded(torch.cat([raw, raw], dim=0))
+            self.assertEqual(tuple(single.shape), (1, 4))
+            self.assertEqual(tuple(many.shape), (6, 4))
+
+    def test_replay_metrics(self) -> None:
+        y_true = [0, 0, 2, 2, 3]
+        y_pred = [0, 2, 2, 2, 3]
+        m = compute_replay_metrics(y_true, y_pred)
+        self.assertEqual(m["samples"], 5)
+        self.assertAlmostEqual(m["accuracy"], 0.8)
+        self.assertEqual(m["per_class"][CLASS_NAMES[3]]["support"], 1)
+        self.assertAlmostEqual(m["per_class"][CLASS_NAMES[3]]["f1"], 1.0)
+        self.assertEqual(m["confusion_matrix"][0][2], 1)
+        empty = compute_replay_metrics([], [])
+        self.assertEqual(empty["samples"], 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

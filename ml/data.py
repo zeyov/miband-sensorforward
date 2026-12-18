@@ -1,0 +1,366 @@
+"""Data loading, resampling, and causal window slicing for action recognition.
+
+Pipeline (kept consistent with the future live host integration):
+
+1. Read raw host/phone CSV rows: device_time_ms, seq, x_g, y_g, z_g, ...
+2. Build a per-raw-sample label array from annotations.csv; gaps are ``其他``.
+3. Resample the three axes to a uniform 25 Hz grid (40 ms), add |a| and a
+   missing/gap flag, and align labels by nearest raw sample.
+4. Slice causal windows: window ends at frame ``e`` and covers
+   ``frames[e - W + 1 : e + 1]`` only (no future samples).
+   Window label = dominant class if its share is >= 60%, else ambiguous (-1).
+"""
+from __future__ import annotations
+
+import csv
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+
+import numpy as np
+
+CLASS_NAMES: Tuple[str, ...] = ("静止", "其他", "顺时针", "逆时针")
+NUM_CLASSES = len(CLASS_NAMES)
+OTHER_LABEL = "其他"
+OTHER_INDEX = CLASS_NAMES.index(OTHER_LABEL)
+CLASS_COLORS: Dict[str, str] = {
+    "静止": "#DB2777",
+    "其他": "#64748B",
+    "顺时针": "#059669",
+    "逆时针": "#7C3AED",
+}
+
+SAMPLE_RATE_HZ = 25.0
+DT_S = 1.0 / SAMPLE_RATE_HZ
+WINDOW_FRAMES = 20           # 0.8 s at 25 Hz
+STRIDE_FRAMES = 5            # 0.2 s -> 75% overlap between training windows
+WINDOW_OVERLAP = 1.0 - STRIDE_FRAMES / WINDOW_FRAMES
+LABEL_OVERLAP_THRESHOLD = 0.60
+GAP_THRESHOLD_S = 0.15
+FEATURE_CHANNELS: Tuple[str, ...] = ("x", "y", "z", "mag", "gap")
+
+
+@dataclass
+class ResampledSession:
+    """A recording resampled onto the uniform 25 Hz grid."""
+
+    name: str
+    source: str
+    raw_time_ms: np.ndarray          # original device timestamps
+    raw_sample_count: int
+    grid_t: np.ndarray               # relative seconds, 0, 0.04, 0.08, ...
+    raw_features: np.ndarray         # float32 [5, T]: x, y, z, |a|, gap
+    frame_labels: np.ndarray         # int64 [T], index into CLASS_NAMES
+
+
+@dataclass
+class WindowSet:
+    """Causal windows sliced from a session."""
+
+    windows: np.ndarray              # float32 [M, 5, W]
+    targets: np.ndarray              # int64 [M], -1 = ambiguous (share < threshold)
+    ends: np.ndarray                 # int64 [M], end frame index in the session
+    purities: np.ndarray             # float32 [M], top-class share in [0, 1]
+
+    def __len__(self) -> int:
+        return int(self.targets.size)
+
+
+# ---------------------------------------------------------------------------
+# Raw CSV and annotations
+# ---------------------------------------------------------------------------
+
+def _to_int(text: str) -> int:
+    try:
+        return int(text)
+    except ValueError:
+        return int(float(text))
+
+
+def read_raw_csv(path: Path) -> Tuple[np.ndarray, np.ndarray]:
+    """Read device_time_ms and x/y/z from a host raw.csv or phone CSV.
+
+    Returns (time_ms int64 [N], xyz float64 [3, N]) sorted by time with
+    duplicate timestamps collapsed (keeping the last row).
+    """
+    path = Path(path)
+    times: List[int] = []
+    xs: List[float] = []
+    ys: List[float] = []
+    zs: List[float] = []
+    with open(path, "r", encoding="utf-8-sig", errors="replace") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            parts = [p.strip() for p in line.split(",")]
+            if len(parts) < 5:
+                continue
+            try:
+                t = _to_int(parts[0])
+                x = float(parts[2])
+                y = float(parts[3])
+                z = float(parts[4])
+            except (TypeError, ValueError):
+                continue
+            times.append(t)
+            xs.append(x)
+            ys.append(y)
+            zs.append(z)
+    if not times:
+        raise ValueError(f"没有有效样本行: {path}")
+    t_arr = np.asarray(times, dtype=np.int64)
+    xyz = np.asarray([xs, ys, zs], dtype=np.float64)
+
+    # Sort by timestamp and keep the last row for duplicate timestamps so
+    # interpolation has strictly increasing coordinates.
+    order = np.argsort(t_arr, kind="stable")
+    t_arr = t_arr[order]
+    xyz = xyz[:, order]
+    keep = np.r_[t_arr[1:] != t_arr[:-1], True]
+    t_arr = t_arr[keep]
+    xyz = xyz[:, keep]
+    return t_arr, xyz
+
+
+def read_raw_labels(raw_time_ms: np.ndarray, annotations_path: Optional[Path]) -> np.ndarray:
+    """Build a per-raw-sample label index array; unannotated samples are 其他."""
+    raw = np.asarray(raw_time_ms, dtype=np.int64)
+    labels = np.full(raw.size, OTHER_INDEX, dtype=np.int64)
+    if annotations_path is None:
+        return labels
+    path = Path(annotations_path)
+    if not path.exists():
+        return labels
+    name_to_idx = {name: i for i, name in enumerate(CLASS_NAMES)}
+    with open(path, "r", encoding="utf-8-sig", newline="") as fh:
+        reader = csv.DictReader(fh)
+        for row in reader:
+            if not row:
+                continue
+            label = (row.get("label") or "").strip()
+            if not label:
+                continue
+            idx = name_to_idx.get(label, OTHER_INDEX)
+            lo: Optional[int] = None
+            length: Optional[int] = None
+            try:
+                lo = int(float(row.get("start_index") or ""))
+                length = int(float(row.get("length") or ""))
+            except (TypeError, ValueError):
+                pass
+            if lo is None or length is None or length <= 0:
+                # Fallback for annotation files without index columns.
+                try:
+                    start_ms = int(float(row.get("start_ms") or ""))
+                    end_ms = int(float(row.get("end_ms") or ""))
+                except (TypeError, ValueError):
+                    continue
+                a = int(np.searchsorted(raw, start_ms, side="left"))
+                b = int(np.searchsorted(raw, end_ms, side="right"))
+                lo, length = a, b - a
+            lo = max(0, min(raw.size, lo))
+            hi = max(lo, min(raw.size, lo + length))
+            if hi > lo:
+                labels[lo:hi] = idx
+    return labels
+
+
+# ---------------------------------------------------------------------------
+# Resampling
+# ---------------------------------------------------------------------------
+
+def resample_signal(
+    raw_time_ms: np.ndarray,
+    xyz: np.ndarray,
+    raw_labels: np.ndarray,
+    sample_rate_hz: float = SAMPLE_RATE_HZ,
+    gap_threshold_s: float = GAP_THRESHOLD_S,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Resample axes to a uniform grid and align labels.
+
+    Returns (grid_t seconds, features [5, T] float32, frame_labels [T] int64).
+    Feature channels: x, y, z, |a|, gap flag.
+    """
+    t_ms = np.asarray(raw_time_ms, dtype=np.int64)
+    xyz = np.asarray(xyz, dtype=np.float64)
+    raw_labels = np.asarray(raw_labels, dtype=np.int64)
+    if t_ms.ndim != 1 or t_ms.size < 2 or xyz.shape != (3, t_ms.size):
+        raise ValueError("原始样本不足或数组形状不匹配")
+    if raw_labels.shape != (t_ms.size,):
+        raise ValueError("标签数组长度与原始样本数不一致")
+
+    dt = 1.0 / float(sample_rate_hz)
+    t_s = (t_ms.astype(np.float64) - float(t_ms[0])) / 1000.0
+    duration = float(t_s[-1])
+    n_grid = int(np.floor(duration / dt + 1e-9)) + 1
+    grid_t = np.arange(n_grid, dtype=np.float64) * dt
+
+    x = np.interp(grid_t, t_s, xyz[0])
+    y = np.interp(grid_t, t_s, xyz[1])
+    z = np.interp(grid_t, t_s, xyz[2])
+    mag = np.sqrt(x * x + y * y + z * z)
+
+    # Local raw sampling interval around each grid time -> gap flag.
+    raw_dt = np.diff(t_s)
+    hi = np.searchsorted(t_s, grid_t, side="right")
+    hi = np.clip(hi, 1, t_s.size - 1)
+    local_dt = raw_dt[hi - 1]
+    gap = (local_dt > gap_threshold_s).astype(np.float32)
+
+    # Align labels by nearest raw sample (index-space annotations avoid the
+    # 1 ms manual-annotation guard band leaking tiny 其他 gaps into labels).
+    pos = np.searchsorted(t_s, grid_t)
+    right = np.clip(pos, 0, t_s.size - 1)
+    left = np.clip(pos - 1, 0, t_s.size - 1)
+    use_left = np.abs(grid_t - t_s[left]) <= np.abs(grid_t - t_s[right])
+    nearest = np.where(use_left, left, right)
+    frame_labels = raw_labels[nearest].astype(np.int64)
+
+    features = np.stack([x, y, z, mag, gap], axis=0).astype(np.float32)
+    return grid_t, features, frame_labels
+
+
+def load_session(path: Path, sample_rate_hz: float = SAMPLE_RATE_HZ) -> ResampledSession:
+    """Load a host session directory (raw.csv) or CSV file into 25 Hz form."""
+    path = Path(path)
+    if path.is_dir():
+        csv_path = path / "raw.csv"
+        ann_path = path / "annotations.csv"
+        name = path.name
+    else:
+        csv_path = path
+        ann_path = path.with_name(path.stem + "_annotations.csv")
+        name = path.stem
+    raw_time_ms, xyz = read_raw_csv(csv_path)
+    raw_labels = read_raw_labels(raw_time_ms, ann_path)
+    grid_t, features, frame_labels = resample_signal(
+        raw_time_ms, xyz, raw_labels, sample_rate_hz=sample_rate_hz
+    )
+    return ResampledSession(
+        name=name,
+        source=str(csv_path),
+        raw_time_ms=raw_time_ms,
+        raw_sample_count=int(raw_time_ms.size),
+        grid_t=grid_t,
+        raw_features=features,
+        frame_labels=frame_labels,
+    )
+
+
+def discover_sessions(data_dir: Path) -> List[Path]:
+    """Return session directories containing raw.csv, sorted by folder name."""
+    data_dir = Path(data_dir)
+    if not data_dir.is_dir():
+        return []
+    return sorted(p for p in data_dir.iterdir() if p.is_dir() and (p / "raw.csv").exists())
+
+
+# ---------------------------------------------------------------------------
+# Normalization and slicing
+# ---------------------------------------------------------------------------
+
+def compute_norm_stats(sessions: Iterable[ResampledSession]) -> Tuple[np.ndarray, np.ndarray]:
+    """Per-channel mean/std for the first 4 channels over resampled frames."""
+    chunks = []
+    for session in sessions:
+        chunks.append(session.raw_features[:4].astype(np.float64))
+    if not chunks:
+        raise ValueError("没有训练会话，无法计算归一化统计量")
+    data = np.concatenate(chunks, axis=1)
+    mean = data.mean(axis=1)
+    std = data.std(axis=1)
+    std = np.maximum(std, 1e-6)
+    return mean.astype(np.float32), std.astype(np.float32)
+
+
+def normalize_features(
+    features: np.ndarray, mean: np.ndarray, std: np.ndarray
+) -> np.ndarray:
+    """Normalize first 4 channels; keep gap flag (channel 4) unchanged."""
+    f = np.asarray(features, dtype=np.float32)
+    out = f.copy()
+    out[:4] = (out[:4] - np.asarray(mean, dtype=np.float32).reshape(4, 1)) / np.asarray(
+        std, dtype=np.float32
+    ).reshape(4, 1)
+    return out
+
+
+def slice_windows(
+    features: np.ndarray,
+    labels: np.ndarray,
+    window_frames: int = WINDOW_FRAMES,
+    stride_frames: int = STRIDE_FRAMES,
+    overlap_threshold: float = LABEL_OVERLAP_THRESHOLD,
+) -> WindowSet:
+    """Slice causal windows ending at each sampled frame.
+
+    A window ending at frame e is ``features[:, e-W+1 : e+1]``.
+    Its label is the majority class if that class covers at least
+    ``overlap_threshold`` of the window, otherwise -1 (ambiguous).
+    """
+    feats = np.asarray(features, dtype=np.float32)
+    labs = np.asarray(labels, dtype=np.int64)
+    if feats.ndim != 2 or labs.ndim != 1 or feats.shape[1] != labs.size:
+        raise ValueError("features 需为 [C, T]，labels 需为 [T]")
+    if window_frames < 1 or stride_frames < 1:
+        raise ValueError("window_frames 和 stride_frames 必须为正")
+    n_frames = int(labs.size)
+    c = int(feats.shape[0])
+    if n_frames < window_frames:
+        return WindowSet(
+            windows=np.zeros((0, c, window_frames), dtype=np.float32),
+            targets=np.zeros(0, dtype=np.int64),
+            ends=np.zeros(0, dtype=np.int64),
+            purities=np.zeros(0, dtype=np.float32),
+        )
+    ends = np.arange(window_frames - 1, n_frames, stride_frames, dtype=np.int64)
+    count = int(ends.size)
+    windows = np.empty((count, c, window_frames), dtype=np.float32)
+    targets = np.full(count, -1, dtype=np.int64)
+    purities = np.zeros(count, dtype=np.float32)
+    for j, e in enumerate(ends):
+        start = int(e) - window_frames + 1
+        stop = int(e) + 1
+        windows[j] = feats[:, start:stop]
+        counts = np.bincount(labs[start:stop], minlength=NUM_CLASSES)
+        top = int(np.argmax(counts))
+        share = float(counts[top]) / float(window_frames)
+        purities[j] = share
+        if share >= float(overlap_threshold) - 1e-9:
+            targets[j] = top
+    return WindowSet(windows=windows, targets=targets, ends=ends, purities=purities)
+
+
+def window_class_counts(targets: np.ndarray) -> np.ndarray:
+    """Counts of non-ambiguous window labels per class."""
+    t = np.asarray(targets, dtype=np.int64)
+    valid = t[t >= 0]
+    return np.bincount(valid, minlength=NUM_CLASSES).astype(np.int64)
+
+
+__all__ = [
+    "CLASS_NAMES",
+    "NUM_CLASSES",
+    "CLASS_COLORS",
+    "OTHER_INDEX",
+    "SAMPLE_RATE_HZ",
+    "DT_S",
+    "WINDOW_FRAMES",
+    "STRIDE_FRAMES",
+    "WINDOW_OVERLAP",
+    "LABEL_OVERLAP_THRESHOLD",
+    "GAP_THRESHOLD_S",
+    "FEATURE_CHANNELS",
+    "ResampledSession",
+    "WindowSet",
+    "read_raw_csv",
+    "read_raw_labels",
+    "resample_signal",
+    "load_session",
+    "discover_sessions",
+    "compute_norm_stats",
+    "normalize_features",
+    "slice_windows",
+    "window_class_counts",
+]
