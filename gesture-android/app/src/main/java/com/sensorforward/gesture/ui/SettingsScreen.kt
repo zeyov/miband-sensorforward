@@ -39,6 +39,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -63,6 +64,8 @@ fun SettingsScreen(
     val context = LocalContext.current
     val resumeTick = rememberResumeTick()
     var threshold by remember { mutableFloatStateOf(AppPrefs.getTriggerThreshold(context)) }
+    var triggerMode by remember { mutableStateOf(AppPrefs.getTriggerMode(context)) }
+    var intervalSec by remember { mutableFloatStateOf(AppPrefs.getTriggerIntervalMs(context) / 1000f) }
     val notificationsGranted = remember(resumeTick) { Permissions.notificationsGranted(context) }
     val accessibilityGranted = remember(resumeTick) { Permissions.accessibilityReady(context) }
     val batteryIgnored = remember(resumeTick) { Permissions.batteryIgnored(context) }
@@ -154,6 +157,55 @@ fun SettingsScreen(
                 valueRange = 0.3f..0.9f,
                 steps = 11,
             )
+        }
+
+        GlassCard(padding = PaddingValues(horizontal = 18.dp, vertical = 14.dp)) {
+            Text("触发方式", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+            Spacer(Modifier.height(10.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                MonochromeButton(
+                    text = "边沿触发",
+                    onClick = {
+                        triggerMode = AppPrefs.TRIGGER_EDGE
+                        AppPrefs.setTriggerMode(context, AppPrefs.TRIGGER_EDGE)
+                    },
+                    modifier = Modifier.weight(1f),
+                    inverted = triggerMode != AppPrefs.TRIGGER_EDGE,
+                )
+                MonochromeButton(
+                    text = "状态触发",
+                    onClick = {
+                        triggerMode = AppPrefs.TRIGGER_STATE
+                        AppPrefs.setTriggerMode(context, AppPrefs.TRIGGER_STATE)
+                    },
+                    modifier = Modifier.weight(1f),
+                    inverted = triggerMode != AppPrefs.TRIGGER_STATE,
+                )
+            }
+            Spacer(Modifier.height(8.dp))
+            Text(
+                if (triggerMode == AppPrefs.TRIGGER_STATE) "识别结果保持在该手势时，按下方间隔重复触发动作"
+                else "识别结果切换到该手势的那一刻触发一次动作",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            if (triggerMode == AppPrefs.TRIGGER_STATE) {
+                Spacer(Modifier.height(12.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("触发间隔", fontWeight = FontWeight.SemiBold, fontSize = 15.sp, modifier = Modifier.weight(1f))
+                    Text("${"%.1f".format(intervalSec)} s", fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                }
+                Slider(
+                    value = intervalSec,
+                    onValueChange = { raw ->
+                        val snapped = (raw * 10f).roundToInt().coerceIn(2, 50) / 10f
+                        intervalSec = snapped
+                        AppPrefs.setTriggerIntervalMs(context, (snapped * 1000f).roundToInt())
+                    },
+                    valueRange = 0.2f..5.0f,
+                    steps = 47,
+                )
+            }
         }
 
         if (state.message.isNotBlank()) {

@@ -53,6 +53,36 @@ object AppPrefs {
 
     const val DEFAULT_THRESHOLD = 0.55f
 
+    // Trigger mode: EDGE = fire only when the stable label changes into a gesture;
+    // STATE = keep firing the gesture's action at a fixed interval while the label persists.
+    const val TRIGGER_EDGE = "edge"
+    const val TRIGGER_STATE = "state"
+    const val DEFAULT_TRIGGER_MODE = TRIGGER_EDGE
+    const val MIN_TRIGGER_INTERVAL_MS = 200
+    const val MAX_TRIGGER_INTERVAL_MS = 5000
+    const val DEFAULT_TRIGGER_INTERVAL_MS = 1000
+
+    fun getTriggerMode(context: Context): String {
+        val raw = prefs(context).getString("trigger_mode", DEFAULT_TRIGGER_MODE) ?: DEFAULT_TRIGGER_MODE
+        return if (raw == TRIGGER_STATE) TRIGGER_STATE else TRIGGER_EDGE
+    }
+
+    fun setTriggerMode(context: Context, mode: String) {
+        val v = if (mode == TRIGGER_STATE) TRIGGER_STATE else TRIGGER_EDGE
+        prefs(context).edit().putString("trigger_mode", v).apply()
+    }
+
+    fun getTriggerIntervalMs(context: Context): Int =
+        prefs(context).getInt("trigger_interval_ms", DEFAULT_TRIGGER_INTERVAL_MS)
+            .coerceIn(MIN_TRIGGER_INTERVAL_MS, MAX_TRIGGER_INTERVAL_MS)
+
+    fun setTriggerIntervalMs(context: Context, valueMs: Int) {
+        prefs(context).edit().putInt(
+            "trigger_interval_ms",
+            valueMs.coerceIn(MIN_TRIGGER_INTERVAL_MS, MAX_TRIGGER_INTERVAL_MS),
+        ).apply()
+    }
+
     fun getModelSource(context: Context): String = prefs(context).getString("model_source", SOURCE_BUNDLED) ?: SOURCE_BUNDLED
     fun setModelSource(context: Context, source: String) { prefs(context).edit().putString("model_source", source).apply() }
 

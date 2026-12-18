@@ -10,6 +10,8 @@ import org.junit.Test
 class GestureLogicTest {
     private val classes = listOf("静止", "顺时针", "逆时针", "响指", "上下晃动", "左转手腕", "右转手腕")
 
+    private fun probs(idx: Int, p: Float = 0.9f) = FloatArray(7) { if (it == idx) p else (1f - p) / 6f }
+
     @Test
     fun configParsesBundledShape() {
         val json = """
@@ -72,48 +74,6 @@ class GestureLogicTest {
     }
 
     @Test
-    fun triggerFiresOnceAfterStableFramesAndRearmsOnDefault() {
-        val trig = GestureTriggerEngine(stableFrames = 3, cooldownMs = 900)
-        fun probs(idx: Int): FloatArray = FloatArray(7) { if (it == idx) 0.9f else 0.01f }
-        assertNull(trig.onPrediction(probs(1), classes, 1000, "静止", 0.6f).firedClass)
-        assertNull(trig.onPrediction(probs(1), classes, 1100, "静止", 0.6f).firedClass)
-        assertEquals("顺时针", trig.onPrediction(probs(1), classes, 1200, "静止", 0.6f).firedClass)
-        // Sustained gesture does not retrigger
-        assertNull(trig.onPrediction(probs(1), classes, 1300, "静止", 0.6f).firedClass)
-        // Rearm with default class for 3 frames
-        repeat(3) { trig.onPrediction(probs(0), classes, 2000L + it * 100, "静止", 0.6f) }
-        // Three stable non-default frames; cooldown 1200 -> 2500 is 1300ms, so fires once
-        assertNull(trig.onPrediction(probs(1), classes, 2300, "静止", 0.6f).firedClass)
-        assertNull(trig.onPrediction(probs(1), classes, 2400, "静止", 0.6f).firedClass)
-        assertEquals("顺时针", trig.onPrediction(probs(1), classes, 2500, "静止", 0.6f).firedClass)
-        // Sustained again stays quiet
-        assertNull(trig.onPrediction(probs(1), classes, 2600, "静止", 0.6f).firedClass)
-    }
-
-    @Test
-    fun triggerRespectsThreshold() {
-        val trig = GestureTriggerEngine(stableFrames = 2, cooldownMs = 500)
-        val low = FloatArray(7) { if (it == 3) 0.5f else 1f / 12f }
-        repeat(5) {
-            val d = trig.onPrediction(low, classes, 100L + it * 50, "静止", 0.8f)
-            assertNull(d.firedClass)
-        }
-        assertFalse(GestureTriggerEngine(stableFrames = 2).onPrediction(FloatArray(0), classes, 0, "静止", 0.6f).firedClass != null)
-    }
-
-    @Test
-    fun triggerFiresAtCoarseWatchPacketCadence() {
-        val trig = GestureTriggerEngine(stableFrames = 3, cooldownMs = 900)
-        fun probs(idx: Int) = FloatArray(7) { if (it == idx) 0.8f else 0.03f }
-        // RPK batches samples (FLUSH_AT=8 / FLUSH_MS=200): worst case ~200 ms between
-        // predictions if only one inference per packet were run. Three qualifying hits
-        // 160 ms apart (320 ms span) must still fire inside the 420 ms tolerance window.
-        assertNull(trig.onPrediction(probs(4), classes, 0, "静止", 0.55f).firedClass)
-        assertNull(trig.onPrediction(probs(4), classes, 160, "静止", 0.55f).firedClass)
-        assertEquals("上下晃动", trig.onPrediction(probs(4), classes, 320, "静止", 0.55f).firedClass)
-    }
-
-    @Test
     fun encoderEmitsWindowForEveryFrameOnceFull() {
         val enc = StreamingWindowEncoder(25.0, 5, 0.15)
         val windows = ArrayList<FloatArray>()
@@ -130,10 +90,107 @@ class GestureLogicTest {
         assertEquals(windows[1][1], windows[2][0], 1e-5f)
     }
 
+    // ---------------- Trigger engine: edge mode (default) ----------------
+
+    @Test
+    fun edgeModeFiresOnceOnEnteringGestureAndAgainAfterDefault() {
+        val trig = GestureTriggerEngine(stableFrames = 3)
+        // 3 qualifying frames -> stable state becomes 顺时针, fires on the entering edge.
+        assertNull(trig.onPrediction(probs(1), classes, 0, "静止", 0.55f).firedClass)
+        assertNull(trig.onPrediction(probs(1), classes, 40, "静止", 0.55f).firedClass)
+        val entered = trig.onPrediction(probs(1), classes, 80, "静止", 0.55f)
+        assertEquals("顺时针", entered.firedClass)
+        assertTrue(entered.stateChanged)
+        // Holding the same state never re-fires in edge mode, no matter how long.
+        for (t in listOf(120L, 160L, 200L, 400L, 1000L)) {
+            assertNull(trig.onPrediction(probs(1), classes, t, "静止", 0.55f).firedClass)
+        }
+        // Resting frames (3 consecutive) return the state to default without firing.
+        assertNull(trig.onPrediction(probs(0), classes, 1040, "静止", 0.55f).firedClass)
+        assertNull(trig.onPrediction(probs(0), classes, 1080, "静止", 0.55f).firedClass)
+        val resting = trig.onPrediction(probs(0), classes, 1120, "静止", 0.55f)
+        assertNull(resting.firedClass)
+        assertEquals("静止", resting.stableClass)
+        // Entering 顺时针 again is a new edge -> fires once more.
+        assertNull(trig.onPrediction(probs(1), classes, 1160, "静止", 0.55f).firedClass)
+        assertNull(trig.onPrediction(probs(1), classes, 1200, "静止", 0.55f).firedClass)
+        assertEquals("顺时针", trig.onPrediction(probs(1), classes, 1240, "静止", 0.55f).firedClass)
+    }
+
+    @Test
+    fun edgeModeFiresNewGestureWithoutReturningToDefault() {
+        val trig = GestureTriggerEngine(stableFrames = 3)
+        assertNull(trig.onPrediction(probs(1), classes, 0, "静止", 0.55f).firedClass)
+        assertNull(trig.onPrediction(probs(1), classes, 40, "静止", 0.55f).firedClass)
+        assertEquals("顺时针", trig.onPrediction(probs(1), classes, 80, "静止", 0.55f).firedClass)
+        // Direct label change 顺时针 -> 逆时针: fires 逆时针 when it becomes stable.
+        assertNull(trig.onPrediction(probs(2), classes, 120, "静止", 0.55f).firedClass)
+        assertNull(trig.onPrediction(probs(2), classes, 160, "静止", 0.55f).firedClass)
+        val switched = trig.onPrediction(probs(2), classes, 200, "静止", 0.55f)
+        assertEquals("逆时针", switched.firedClass)
+        assertEquals("逆时针", switched.stableClass)
+        // Still holding 逆时针 -> no repeat in edge mode.
+        assertNull(trig.onPrediction(probs(2), classes, 240, "静止", 0.55f).firedClass)
+    }
+
+    // ---------------- Trigger engine: state mode ----------------
+
+    @Test
+    fun stateModeRepeatsAtConfiguredIntervalWhileGesturePersists() {
+        val trig = GestureTriggerEngine(stableFrames = 3)
+        val firedAt = ArrayList<Long>()
+        for (t in 0L..1000L step 40L) {
+            val d = trig.onPrediction(probs(3), classes, t, "静止", 0.55f, TriggerMode.STATE, 400L)
+            if (d.firedClass != null) {
+                assertEquals("响指", d.firedClass)
+                firedAt.add(t)
+            }
+        }
+        // Fires on entering (t=80), then every 400 ms while 响指 stays the stable state.
+        assertEquals(listOf(80L, 480L, 880L), firedAt)
+        // Returning to default stops the repetition.
+        for (t in listOf(1040L, 1080L, 1120L)) {
+            assertNull(trig.onPrediction(probs(0), classes, t, "静止", 0.55f, TriggerMode.STATE, 400L).firedClass)
+        }
+        // Re-entering 响指 fires again on entry even though the interval has not elapsed.
+        assertNull(trig.onPrediction(probs(3), classes, 1160, "静止", 0.55f, TriggerMode.STATE, 400L).firedClass)
+        assertNull(trig.onPrediction(probs(3), classes, 1200, "静止", 0.55f, TriggerMode.STATE, 400L).firedClass)
+        assertEquals("响指", trig.onPrediction(probs(3), classes, 1240, "静止", 0.55f, TriggerMode.STATE, 400L).firedClass)
+    }
+
+    @Test
+    fun stateModeSwitchingGestureFiresNewGestureImmediately() {
+        val trig = GestureTriggerEngine(stableFrames = 3)
+        assertNull(trig.onPrediction(probs(1), classes, 0, "静止", 0.55f, TriggerMode.STATE, 2000L).firedClass)
+        assertNull(trig.onPrediction(probs(1), classes, 40, "静止", 0.55f, TriggerMode.STATE, 2000L).firedClass)
+        assertEquals("顺时针", trig.onPrediction(probs(1), classes, 80, "静止", 0.55f, TriggerMode.STATE, 2000L).firedClass)
+        // Long interval not elapsed, but the state changed to 逆时针 -> fires immediately.
+        assertNull(trig.onPrediction(probs(2), classes, 120, "静止", 0.55f, TriggerMode.STATE, 2000L).firedClass)
+        assertNull(trig.onPrediction(probs(2), classes, 160, "静止", 0.55f, TriggerMode.STATE, 2000L).firedClass)
+        assertEquals("逆时针", trig.onPrediction(probs(2), classes, 200, "静止", 0.55f, TriggerMode.STATE, 2000L).firedClass)
+        // Holding 逆时针 waits for the 2000 ms interval (fired at 200 -> next at 2200).
+        assertNull(trig.onPrediction(probs(2), classes, 240, "静止", 0.55f, TriggerMode.STATE, 2000L).firedClass)
+        assertNull(trig.onPrediction(probs(2), classes, 2160, "静止", 0.55f, TriggerMode.STATE, 2000L).firedClass)
+        assertEquals("逆时针", trig.onPrediction(probs(2), classes, 2200, "静止", 0.55f, TriggerMode.STATE, 2000L).firedClass)
+        assertNull(trig.onPrediction(probs(2), classes, 2240, "静止", 0.55f, TriggerMode.STATE, 2000L).firedClass)
+    }
+
+    // ---------------- Trigger engine: debouncing / robustness ----------------
+
+    @Test
+    fun triggerRespectsThreshold() {
+        val trig = GestureTriggerEngine(stableFrames = 2)
+        val low = FloatArray(7) { if (it == 3) 0.5f else 1f / 12f }
+        repeat(5) {
+            val d = trig.onPrediction(low, classes, 100L + it * 50, "静止", 0.8f)
+            assertNull(d.firedClass)
+        }
+        assertNull(GestureTriggerEngine(stableFrames = 2).onPrediction(FloatArray(0), classes, 0, "静止", 0.6f).firedClass)
+    }
+
     @Test
     fun triggerIgnoresSingleFrameSpike() {
-        val trig = GestureTriggerEngine(stableFrames = 3, cooldownMs = 500)
-        fun probs(idx: Int, p: Float) = FloatArray(7) { if (it == idx) p else (1f - p) / 6f }
+        val trig = GestureTriggerEngine(stableFrames = 3)
         // One confident frame followed by resting frames must not fire.
         assertNull(trig.onPrediction(probs(1, 0.95f), classes, 1000, "静止", 0.55f).firedClass)
         for (t in listOf(1040L, 1080L, 1120L, 1160L)) {
@@ -146,8 +203,7 @@ class GestureLogicTest {
 
     @Test
     fun triggerToleratesOneLowConfidenceFrameInsideWindow() {
-        val trig = GestureTriggerEngine(stableFrames = 3, cooldownMs = 900)
-        fun probs(idx: Int, p: Float) = FloatArray(7) { if (it == idx) p else (1f - p) / 6f }
+        val trig = GestureTriggerEngine(stableFrames = 3)
         // 25 Hz frames: qualifying, low-confidence dip (top-1 still the gesture), qualifying, qualifying.
         assertNull(trig.onPrediction(probs(5, 0.8f), classes, 0, "静止", 0.55f).firedClass)
         assertNull(trig.onPrediction(probs(5, 0.4f), classes, 40, "静止", 0.55f).firedClass)
@@ -156,15 +212,26 @@ class GestureLogicTest {
     }
 
     @Test
-    fun triggerFiresDifferentGestureWithoutReturningToDefault() {
-        val trig = GestureTriggerEngine(stableFrames = 3, cooldownMs = 900)
-        fun probs(idx: Int) = FloatArray(7) { if (it == idx) 0.9f else 0.01f }
-        assertNull(trig.onPrediction(probs(1), classes, 0, "静止", 0.55f).firedClass)
-        assertNull(trig.onPrediction(probs(1), classes, 40, "静止", 0.55f).firedClass)
-        assertEquals("顺时针", trig.onPrediction(probs(1), classes, 80, "静止", 0.55f).firedClass)
-        // Immediately followed by another gesture class (no resting frames in between).
-        assertNull(trig.onPrediction(probs(2), classes, 120, "静止", 0.55f).firedClass)
-        assertNull(trig.onPrediction(probs(2), classes, 160, "静止", 0.55f).firedClass)
-        assertEquals("逆时针", trig.onPrediction(probs(2), classes, 200, "静止", 0.55f).firedClass)
+    fun triggerFiresAtCoarseWatchPacketCadence() {
+        val trig = GestureTriggerEngine(stableFrames = 3)
+        fun p(idx: Int) = FloatArray(7) { if (it == idx) 0.8f else 0.03f }
+        // RPK batches samples (FLUSH_AT=8 / FLUSH_MS=200): worst case ~200 ms between
+        // predictions if only one inference per packet were run. Three qualifying hits
+        // 160 ms apart (320 ms span) must still fire inside the 420 ms tolerance window.
+        assertNull(trig.onPrediction(p(4), classes, 0, "静止", 0.55f).firedClass)
+        assertNull(trig.onPrediction(p(4), classes, 160, "静止", 0.55f).firedClass)
+        assertEquals("上下晃动", trig.onPrediction(p(4), classes, 320, "静止", 0.55f).firedClass)
+    }
+
+    @Test
+    fun resetClearsStableStateSoNextGestureIsAnEdge() {
+        val trig = GestureTriggerEngine(stableFrames = 3)
+        assertNull(trig.onPrediction(probs(3), classes, 0, "静止", 0.55f).firedClass)
+        assertNull(trig.onPrediction(probs(3), classes, 40, "静止", 0.55f).firedClass)
+        assertEquals("响指", trig.onPrediction(probs(3), classes, 80, "静止", 0.55f).firedClass)
+        trig.reset()
+        assertNull(trig.onPrediction(probs(3), classes, 120, "静止", 0.55f).firedClass)
+        assertNull(trig.onPrediction(probs(3), classes, 160, "静止", 0.55f).firedClass)
+        assertEquals("响指", trig.onPrediction(probs(3), classes, 200, "静止", 0.55f).firedClass)
     }
 }

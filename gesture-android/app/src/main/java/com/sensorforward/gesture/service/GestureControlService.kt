@@ -25,6 +25,7 @@ import com.sensorforward.gesture.model.GestureEngine
 import com.sensorforward.gesture.model.GestureModelConfig
 import com.sensorforward.gesture.model.GestureTriggerEngine
 import com.sensorforward.gesture.model.StreamingWindowEncoder
+import com.sensorforward.gesture.model.TriggerMode
 import com.sensorforward.gesture.notification.HyperOsIsland
 import com.sensorforward.gesture.notification.NotificationHelper
 import com.sensorforward.gesture.sensor.CsvRecorder
@@ -142,7 +143,7 @@ class GestureControlService : Service(), WearableBandController.Callback {
     private var band: WearableBandController? = null
     private var engine: GestureEngine? = null
     private var encoder: StreamingWindowEncoder? = null
-    private val trigger = GestureTriggerEngine(stableFrames = 3, cooldownMs = 900L)
+    private val trigger = GestureTriggerEngine(stableFrames = 3)
     private val ioExecutor = Executors.newSingleThreadExecutor()
     private val inferenceExecutor = Executors.newSingleThreadExecutor()
     private val inferenceBusy = AtomicBoolean(false)
@@ -873,10 +874,15 @@ class GestureControlService : Service(), WearableBandController.Callback {
         val now = SystemClock.elapsedRealtime()
         // Triggering uses the raw frame probabilities: EMA smoothing (kept for the UI
         // display below) delays onset and caps single-frame peaks, which made short
-        // gestures never reach the threshold on real devices.
+        // gestures never reach the threshold on real devices. The engine debounces the
+        // label state and either fires on label changes (EDGE) or repeats while the
+        // gesture state persists (STATE, interval from settings).
+        val mode = if (AppPrefs.getTriggerMode(this) == AppPrefs.TRIGGER_STATE) TriggerMode.STATE else TriggerMode.EDGE
         val decision = trigger.onPrediction(
             probs = raw, classes = cfg.classes, nowMs = now,
             defaultClass = cfg.defaultClass, threshold = AppPrefs.getTriggerThreshold(this),
+            mode = mode,
+            repeatIntervalMs = AppPrefs.getTriggerIntervalMs(this).toLong(),
         )
 
         var pulse = false
@@ -889,7 +895,9 @@ class GestureControlService : Service(), WearableBandController.Callback {
                 lastActionText = "$gesture → ${action.label}"
                 lastActionShort = action.label
                 actionHoldUntil = now + 1300L
-                pulse = true
+                // Auto-expand the native island on the entering edge only; repeated state
+                // triggers still execute/show feedback without re-expanding every interval.
+                pulse = decision.stateChanged
                 val failure = if (ok) "" else actionFailureMessage(action)
                 GestureRepository.update {
                     it.copy(lastAction = lastActionText, message = failure)
