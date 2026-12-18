@@ -10,6 +10,9 @@ DATA_DIR = Path(os.environ.get("SENSOR_HOST_DATA", str(BASE_DIR / "data")))
 SESSIONS_DIR = DATA_DIR / "sessions"
 LABELS_FILE = DATA_DIR / "labels.json"
 SETTINGS_FILE = DATA_DIR / "settings.json"
+# Trained action-recognition artifacts belong to the host project itself and
+# stay available even when --data-dir overrides the runtime recording folder.
+ACTION_MODEL_DIR = BASE_DIR / "data" / "models" / "action"
 
 DEFAULT_HOST = "0.0.0.0"
 DEFAULT_PORT = 9000

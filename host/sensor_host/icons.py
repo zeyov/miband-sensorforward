@@ -97,6 +97,10 @@ def make_icon(name: str, color: str = "#14213A", size: int = 64) -> Image.Image:
         line([(34, 50), (46, 63), (68, 37)], 10)
     elif name == "check":
         line([(18, 52), (41, 76), (84, 26)], 13)
+    elif name == "activity":
+        line([(8, 54), (30, 54), (40, 26), (53, 78), (64, 42), (74, 54), (92, 54)], 10)
+    elif name == "dot":
+        circle(50, 50, 18, fill=color)
     else:
         circle(50, 50, 30, outline=color, width=9)
     return img.resize((size, size), Image.LANCZOS)

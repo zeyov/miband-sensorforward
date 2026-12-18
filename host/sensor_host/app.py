@@ -40,11 +40,15 @@ from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg  # noqa: E402
 from matplotlib.figure import Figure  # noqa: E402
 
 from .config import (  # noqa: E402
-    APP_NAME, COLORS, DEFAULT_HOST, DEFAULT_LABELS, DEFAULT_MODE, DEFAULT_OTHER_LABEL,
-    DEFAULT_PORT, LABELS_FILE, LIVE_MAX_POINTS, LIVE_WINDOW_S, SESSIONS_DIR,
-    SETTINGS_FILE, VERSION,
+    ACTION_MODEL_DIR, APP_NAME, COLORS, DEFAULT_HOST, DEFAULT_LABELS, DEFAULT_MODE,
+    DEFAULT_OTHER_LABEL, DEFAULT_PORT, LABELS_FILE, LIVE_MAX_POINTS, LIVE_WINDOW_S,
+    SESSIONS_DIR, SETTINGS_FILE, VERSION,
 )
 from . import firewall  # noqa: E402
+from .action import (  # noqa: E402
+    DEFAULT_ACTION_CLASSES, DEFAULT_ACTION_COLORS, ActionModel, ActionPrediction,
+    ActionWorker, load_action_model,
+)
 from .labels import LabelStore  # noqa: E402
 from .network_info import format_lan_hint  # noqa: E402
 from .protocol import Sample, StreamParser  # noqa: E402
@@ -141,7 +145,7 @@ def auto_range(values: np.ndarray) -> float:
 
 
 class HostApp(ctk.CTk):
-    def __init__(self, auto_firewall: bool = True) -> None:
+    def __init__(self, auto_firewall: bool = True, action_model_dir: Optional[Path] = None) -> None:
         super().__init__()
         ctk.set_appearance_mode("light")
         ctk.set_default_color_theme("blue")
@@ -157,6 +161,25 @@ class HostApp(ctk.CTk):
         self._fw_checked_ports = set()
         self._icon_cache: dict = {}
 
+        # ---- action recognition model (optional downstream of listening) ----
+        self.action_model_dir = (
+            Path(action_model_dir) if action_model_dir is not None else ACTION_MODEL_DIR
+        )
+        self.action_model: Optional[ActionModel] = None
+        self.action_model_error: Optional[str] = None
+        try:
+            self.action_model = load_action_model(self.action_model_dir)
+        except Exception as exc:  # noqa: BLE001 - recognition button stays disabled
+            self.action_model_error = f"{type(exc).__name__}: {exc}"
+        self.action_worker: Optional[ActionWorker] = None
+        self._action_display_seq = -1
+        if self.action_model is not None:
+            self.action_classes = list(self.action_model.classes)
+            self.action_colors = dict(self.action_model.colors)
+        else:
+            self.action_classes = list(DEFAULT_ACTION_CLASSES)
+            self.action_colors = dict(DEFAULT_ACTION_COLORS)
+
         ui_scale = self._get_ui_scale()
         self.fig_dpi = max(100, int(round(100 * ui_scale)))
         self._apply_adaptive_geometry(ui_scale)
@@ -170,6 +193,8 @@ class HostApp(ctk.CTk):
         self.f_tiny = ctk.CTkFont(family=FONT_UI, size=10)
         self.f_mono = ctk.CTkFont(family="Consolas", size=11)
         self.f_mono_big = ctk.CTkFont(family="Consolas", size=19, weight="bold")
+        self.f_mono_mid = ctk.CTkFont(family="Consolas", size=14, weight="bold")
+        self.f_action = ctk.CTkFont(family=FONT_UI, size=20, weight="bold")
 
         # ---- core state ----
         SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
@@ -212,6 +237,7 @@ class HostApp(ctk.CTk):
         self._last_ui_update = 0.0
 
         self._build_ui()
+        self._sync_mode_controls()
         self._refresh_sessions()
         self._render_annotation_plot()
         self._update_periodic_ui(force=True)
@@ -274,6 +300,7 @@ class HostApp(ctk.CTk):
         def show(_e=None):
             if state["win"] is not None:
                 return
+            tip = getattr(widget, "_tooltip_text", text) or text
             try:
                 x = widget.winfo_rootx() + widget.winfo_width() // 2
                 y = widget.winfo_rooty() + widget.winfo_height() + 6
@@ -283,7 +310,7 @@ class HostApp(ctk.CTk):
                 tw = tk.Toplevel(self)
                 tw.wm_overrideredirect(True)
                 tw.configure(bg="#14213A")
-                tk.Label(tw, text=text, bg="#14213A", fg="#FFFFFF", font=(FONT_UI, 9),
+                tk.Label(tw, text=tip, bg="#14213A", fg="#FFFFFF", font=(FONT_UI, 9),
                          padx=7, pady=3, bd=0).pack()
                 tw.update_idletasks()
                 x = max(4, x - tw.winfo_reqwidth() // 2)
@@ -296,6 +323,9 @@ class HostApp(ctk.CTk):
         widget.bind("<Leave>", hide, add="+")
         widget.bind("<ButtonPress>", hide, add="+")
         widget.bind("<Destroy>", hide, add="+")
+
+    def _set_tooltip(self, widget, text: str) -> None:
+        widget._tooltip_text = text
 
     def _icon_button(self, parent, icon_name: str, command, tooltip: str = "",
                      kind: str = "secondary", width: int = 34, height: int = 30,
@@ -336,19 +366,17 @@ class HostApp(ctk.CTk):
         header = ctk.CTkFrame(self, fg_color="transparent")
         header.grid(row=0, column=0, sticky="ew", padx=16, pady=(10, 2))
         header.grid_columnconfigure(1, weight=1)
-        left = ctk.CTkFrame(header, fg_color="transparent")
-        left.grid(row=0, column=0, sticky="w")
-        ctk.CTkLabel(left, text="SENSOR FORWARD", font=self.f_title, text_color=C_TEXT).pack(anchor="w")
-        self.lbl_recv_pill = ctk.CTkLabel(
-            header, text="未监听", font=self.f_small, text_color=C_MUTED,
-            fg_color=C_PILL, corner_radius=15, height=30, width=150,
+        ctk.CTkLabel(header, text="SENSOR FORWARD", font=self.f_title, text_color=C_TEXT).grid(
+            row=0, column=0, sticky="w"
         )
-        self.lbl_recv_pill.grid(row=0, column=2, sticky="e", padx=(0, 8))
-        self.lbl_rec_pill = ctk.CTkLabel(
-            header, text="未录制", font=self.f_small, text_color=C_MUTED,
-            fg_color=C_PILL, corner_radius=15, height=30, width=150,
-        )
-        self.lbl_rec_pill.grid(row=0, column=3, sticky="e")
+        chip_kw = dict(font=self.f_small, corner_radius=15, height=28, width=72,
+                       fg_color=C_PILL, text_color=C_MUTED)
+        self.chip_listen = ctk.CTkLabel(header, text="监听", **chip_kw)
+        self.chip_listen.grid(row=0, column=2, sticky="e", padx=(0, 6))
+        self.chip_record = ctk.CTkLabel(header, text="录制", **chip_kw)
+        self.chip_record.grid(row=0, column=3, sticky="e", padx=(0, 6))
+        self.chip_action = ctk.CTkLabel(header, text="识别", **chip_kw)
+        self.chip_action.grid(row=0, column=4, sticky="e")
 
         # ---------- main area ----------
         main = ctk.CTkFrame(self, fg_color="transparent")
@@ -387,8 +415,8 @@ class HostApp(ctk.CTk):
         self.lbl_status_right.pack(side="right")
 
     def _build_sidebar(self, side) -> None:
-        # --- 数据接收 ---
-        card = self._side_card(side, "数据接收")
+        # --- 接收 ---
+        card = self._side_card(side, "接收")
         self.var_mode = tk.StringVar(value=DEFAULT_MODE)
         self.seg_mode = ctk.CTkSegmentedButton(
             card, values=["UDP", "TCP"], variable=self.var_mode, height=30, font=self.f_small,
@@ -424,71 +452,78 @@ class HostApp(ctk.CTk):
             fg_color=C_BLUE, hover_color=C_BLUE_HOVER, text_color="white", command=self._toggle_listen,
         )
         self.btn_listen.pack(fill="x", padx=12, pady=(10, 6))
-        self.lbl_net_stats = ctk.CTkLabel(
-            card, text="未监听", font=self.f_small, text_color=C_MUTED, justify="left",
-            anchor="w", wraplength=268,
-        )
-        self.lbl_net_stats.pack(fill="x", padx=12, pady=(0, 5))
+        self._attach_tooltip(self.btn_listen, "开始/停止监听")
+
         try:
             lan_hint = format_lan_hint()
         except Exception:
             lan_hint = "本机 IP：检测失败"
         self.lbl_lan_ip = ctk.CTkLabel(
-            card, text=lan_hint, font=self.f_small, text_color=C_CYAN, justify="left",
+            card, text=lan_hint, font=self.f_tiny, text_color=C_CYAN, justify="left",
             anchor="w", wraplength=268,
         )
-        self.lbl_lan_ip.pack(fill="x", padx=12, pady=(0, 4))
+        self.lbl_lan_ip.pack(fill="x", padx=12, pady=(0, 2))
         fw_row = ctk.CTkFrame(card, fg_color="transparent")
-        fw_row.pack(fill="x", padx=12, pady=(0, 10))
+        fw_row.pack(fill="x", padx=12, pady=(0, 8))
         self.lbl_fw_status = ctk.CTkLabel(
-            fw_row, text="防火墙：检测中…", font=self.f_tiny, text_color=C_FAINT,
-            justify="left", anchor="w", wraplength=200,
+            fw_row, text="防火墙 检测中…", font=self.f_tiny, text_color=C_FAINT,
+            justify="left", anchor="w", wraplength=230,
         )
         self.lbl_fw_status.pack(side="left", fill="x", expand=True)
         self.btn_fw = self._icon_button(
             fw_row, "shield", self._manual_firewall_fix, "放行防火墙端口",
-            width=32, height=26, icon_size=16,
+            width=32, height=26, icon_size=15,
         )
         self.btn_fw.pack(side="right")
 
-        # --- 数据录制 ---
-        card = self._side_card(side, "数据录制")
+        # --- 录制 / 识别（监听的两个并列下游，目前互斥）---
+        card = self._side_card(side, "录制 / 识别")
+        mode_row = ctk.CTkFrame(card, fg_color="transparent")
+        mode_row.pack(fill="x", padx=12, pady=(4, 6))
+        mode_row.grid_columnconfigure(0, weight=1, uniform="mode")
+        mode_row.grid_columnconfigure(1, weight=1, uniform="mode")
         self.btn_record = ctk.CTkButton(
-            card, text="录制", image=self._icon("record", "#FFFFFF", 18), compound="left",
-            height=38, corner_radius=12, font=self.f_h2,
-            fg_color="#047857", hover_color="#065F46", text_color="white", command=self._toggle_record,
+            mode_row, text="录制", image=self._icon("record", "#FFFFFF", 17), compound="left",
+            height=34, corner_radius=11, font=self.f_h2, fg_color="#047857",
+            hover_color="#065F46", text_color="#FFFFFF", command=self._toggle_record,
         )
-        self.btn_record.pack(fill="x", padx=12, pady=(4, 8))
+        self.btn_record.grid(row=0, column=0, sticky="ew", padx=(0, 4))
+        self._attach_tooltip(self.btn_record, "开始录制")
+        self.btn_action = ctk.CTkButton(
+            mode_row, text="识别", image=self._icon("activity", "#FFFFFF", 17), compound="left",
+            height=34, corner_radius=11, font=self.f_h2, fg_color=C_VIOLET,
+            hover_color="#5B21B6", text_color="#FFFFFF", command=self._toggle_action_recognition,
+        )
+        self.btn_action.grid(row=0, column=1, sticky="ew", padx=(4, 0))
+        self._attach_tooltip(self.btn_action, "开始动作识别")
+
+        opt_row = ctk.CTkFrame(card, fg_color="transparent")
+        opt_row.pack(fill="x", padx=12, pady=(0, 8))
+        opt_row.grid_columnconfigure(1, weight=1)
         self.var_autoload = tk.BooleanVar(value=True)
         self.chk_autoload = ctk.CTkCheckBox(
-            card, text="停止后自动加载到「数据标注」", variable=self.var_autoload,
+            opt_row, text="自动加载", variable=self.var_autoload,
             font=self.f_tiny, text_color=C_MUTED, checkbox_width=17, checkbox_height=17,
-            corner_radius=5, fg_color=C_BLUE, hover_color=C_BLUE_HOVER, border_color="#94A3B8",
-            checkmark_color="#FFFFFF",
+            corner_radius=5, fg_color=C_BLUE, hover_color=C_BLUE_HOVER,
+            border_color="#94A3B8", checkmark_color="#FFFFFF",
         )
-        self.chk_autoload.pack(anchor="w", padx=12)
-        evt_row = ctk.CTkFrame(card, fg_color="transparent")
-        evt_row.pack(fill="x", padx=12, pady=(8, 0))
+        self.chk_autoload.grid(row=0, column=0, sticky="w")
         self.btn_event = ctk.CTkButton(
-            evt_row, text=f"事件 ({self.settings.event_hotkey})",
-            image=self._icon("flag", C_SECONDARY_TEXT, 15), compound="left",
+            opt_row, text=self.settings.event_hotkey,
+            image=self._icon("flag", C_SECONDARY_TEXT, 14), compound="left",
             height=28, corner_radius=9, font=self.f_tiny, fg_color=C_SECONDARY,
             hover_color=C_SECONDARY_HOVER, text_color=C_SECONDARY_TEXT, command=self._mark_event,
         )
-        self.btn_event.pack(side="left", fill="x", expand=True)
+        self.btn_event.grid(row=0, column=1, sticky="ew", padx=(6, 4))
+        self._attach_tooltip(self.btn_event, "标记事件（录制时可用）")
         self.btn_hotkey = self._icon_button(
-            evt_row, "keyboard", self._toggle_capture_hotkey, "设置事件快捷键",
-            width=34, height=28, icon_size=16,
+            opt_row, "keyboard", self._toggle_capture_hotkey, "设置事件快捷键",
+            width=30, height=28, icon_size=15,
         )
-        self.btn_hotkey.pack(side="left", padx=(6, 0))
-        self.lbl_rec_info = ctk.CTkLabel(
-            card, text="未录制", font=self.f_tiny, text_color=C_MUTED, justify="left",
-            anchor="w", wraplength=268,
-        )
-        self.lbl_rec_info.pack(fill="x", padx=12, pady=(6, 10))
+        self.btn_hotkey.grid(row=0, column=2, sticky="e")
 
-        # --- 会话与文件 ---
-        card = self._side_card(side, "会话与标注文件")
+        # --- 会话 ---
+        card = self._side_card(side, "会话")
         self.session_list = tk.Listbox(
             card, height=7, bg="#FFFFFF", fg="#1E293B", selectbackground="#DBEAFE",
             selectforeground="#1D4ED8", highlightthickness=1, highlightbackground=C_BORDER,
@@ -519,27 +554,79 @@ class HostApp(ctk.CTk):
     # ---------------- live tab ----------------
     def _build_live_tab(self, tab) -> None:
         tab.grid_columnconfigure(0, weight=1)
-        tab.grid_rowconfigure(1, weight=1)
+        tab.grid_rowconfigure(2, weight=1)
 
-        cards = ctk.CTkFrame(tab, fg_color="transparent")
-        cards.grid(row=0, column=0, sticky="ew", padx=10, pady=(6, 8))
+        # --- action recognition readout (display only) ---
+        rec_card = ctk.CTkFrame(
+            tab, fg_color=C_PANEL_ALT, corner_radius=14, border_width=1, border_color=C_BORDER,
+        )
+        rec_card.grid(row=0, column=0, sticky="ew", padx=10, pady=(6, 8))
+        rec_card.grid_columnconfigure(1, weight=1)
+        left = ctk.CTkFrame(rec_card, fg_color="transparent")
+        left.grid(row=0, column=0, sticky="w", padx=(14, 12), pady=7)
+        ctk.CTkLabel(left, text="当前动作", font=self.f_tiny, text_color=C_MUTED, anchor="w").pack(anchor="w")
+        val_row = ctk.CTkFrame(left, fg_color="transparent")
+        val_row.pack(anchor="w", pady=(1, 0))
+        self.lbl_action = ctk.CTkLabel(
+            val_row, text="—", font=self.f_action, text_color=C_FAINT, anchor="w",
+        )
+        self.lbl_action.pack(side="left")
+        self.lbl_action_conf = ctk.CTkLabel(
+            val_row, text="", font=self.f_mono_mid, text_color=C_MUTED, anchor="w", width=54,
+        )
+        self.lbl_action_conf.pack(side="left", padx=(8, 0), pady=(5, 0))
+
+        probs_frame = ctk.CTkFrame(rec_card, fg_color="transparent")
+        probs_frame.grid(row=0, column=1, sticky="ew", padx=(0, 12), pady=8)
+        self.action_prob_widgets: dict = {}
+        for i, name in enumerate(self.action_classes):
+            probs_frame.grid_columnconfigure(i, weight=1, uniform="prob")
+            col = ctk.CTkFrame(probs_frame, fg_color="transparent")
+            col.grid(row=0, column=i, sticky="ew", padx=(0 if i == 0 else 8, 0))
+            color = self.action_colors.get(name, "#64748B")
+            head = ctk.CTkFrame(col, fg_color="transparent")
+            head.pack(fill="x")
+            ctk.CTkLabel(
+                head, text=name, font=self.f_tiny, text_color=color, anchor="w",
+            ).pack(side="left")
+            pct = ctk.CTkLabel(head, text="0%", font=self.f_tiny, text_color=C_MUTED, anchor="e")
+            pct.pack(side="right")
+            bar = ctk.CTkProgressBar(
+                col, height=6, corner_radius=3, fg_color=C_PILL, progress_color=color,
+            )
+            bar.set(0.0)
+            bar.pack(fill="x", pady=(3, 0))
+            self.action_prob_widgets[name] = {"pct": pct, "bar": bar, "color": color}
+
+        # --- compact live stats strip ---
+        stats = ctk.CTkFrame(
+            tab, fg_color=C_PANEL_ALT, corner_radius=12, border_width=1, border_color=C_BORDER,
+        )
+        stats.grid(row=1, column=0, sticky="ew", padx=10, pady=(0, 8))
         specs = [
             ("mag", "|a| (g)", C_CYAN), ("x", "X (g)", C_CYAN), ("y", "Y (g)", C_GREEN),
             ("z", "Z (g)", C_VIOLET), ("hz", "速率", C_AMBER), ("n", "样本", C_MUTED),
         ]
         self.live_stat_values = {}
         for i, (key, title, color) in enumerate(specs):
-            cards.grid_columnconfigure(i, weight=1, uniform="stat")
-            c = ctk.CTkFrame(cards, fg_color=C_PANEL_ALT, corner_radius=14, border_width=1, border_color=C_BORDER)
-            c.grid(row=0, column=i, sticky="ew", padx=(0 if i == 0 else 8, 0))
-            ctk.CTkLabel(c, text=title, font=self.f_tiny, text_color=color, anchor="w").pack(fill="x", padx=10, pady=(7, 0))
+            stats.grid_columnconfigure(i, weight=1, uniform="stat")
+            cell = ctk.CTkFrame(stats, fg_color="transparent")
+            cell.grid(row=0, column=i, sticky="ew", padx=(12 if i == 0 else 8, 0), pady=5)
+            ctk.CTkLabel(
+                cell, text=title, font=self.f_tiny, text_color=color, anchor="w",
+            ).pack(fill="x")
             initial = "0.0 Hz" if key == "hz" else ("0" if key == "n" else "0.00")
-            val = ctk.CTkLabel(c, text=initial, font=self.f_mono_big, text_color=C_TEXT, anchor="w")
-            val.pack(fill="x", padx=10, pady=(0, 7))
+            val = ctk.CTkLabel(
+                cell, text=initial, font=self.f_mono_mid, text_color=C_TEXT, anchor="w",
+            )
+            val.pack(fill="x")
             self.live_stat_values[key] = val
 
-        plot_card = ctk.CTkFrame(tab, fg_color=C_PLOT_BG, corner_radius=14, border_width=1, border_color=C_BORDER)
-        plot_card.grid(row=1, column=0, sticky="nsew", padx=10, pady=(0, 10))
+        # --- waveform plot ---
+        plot_card = ctk.CTkFrame(
+            tab, fg_color=C_PLOT_BG, corner_radius=14, border_width=1, border_color=C_BORDER,
+        )
+        plot_card.grid(row=2, column=0, sticky="nsew", padx=10, pady=(0, 10))
         self.live_plot_card = plot_card
         self.live_fig = Figure(figsize=(8, 4.4), dpi=self.fig_dpi, facecolor=C_PLOT_BG)
         self.live_axes = list(self.live_fig.subplots(3, 1, sharex=True))
@@ -732,17 +819,17 @@ class HostApp(ctk.CTk):
 
     def _update_fw_label(self, state: str, port: int) -> None:
         if state == "checking":
-            text, color = f"防火墙：检测 {port}…", C_MUTED
+            text, color = f"防火墙 检测 {port}…", C_MUTED
         elif state == "prompt":
-            text, color = "防火墙：等待授权…", C_AMBER
+            text, color = "防火墙 等待授权…", C_AMBER
         elif state == "ok":
-            text, color = f"防火墙：已放行 {port}", C_GREEN
+            text, color = f"防火墙 已放行 {port}", C_GREEN
         elif state == "na":
-            text, color = "防火墙：无需设置", C_MUTED
+            text, color = "防火墙 无需设置", C_MUTED
         elif state == "off":
-            text, color = "防火墙：已关闭", C_AMBER
+            text, color = "防火墙 已关闭", C_AMBER
         else:
-            text, color = "防火墙：未放行", C_RED
+            text, color = "防火墙 未放行", C_RED
         try:
             self.lbl_fw_status.configure(text=text, text_color=color)
         except Exception:
@@ -831,8 +918,7 @@ class HostApp(ctk.CTk):
             self.focus_set()
         except Exception:
             pass
-        self.btn_event.configure(text="按下快捷键…")
-        self.btn_hotkey.configure(image=self._icon("clear_all", C_SECONDARY_TEXT, 16))
+        self._sync_mode_controls()
         self._set_status("按下新的快捷键（可带 Ctrl / Shift / Alt 组合），Esc 取消")
 
         def timeout() -> None:
@@ -846,16 +932,14 @@ class HostApp(ctk.CTk):
             return
         self._capturing_hotkey = False
         self._capture_token += 1
-        self.btn_event.configure(text=f"事件 ({self.settings.event_hotkey})")
-        self.btn_hotkey.configure(image=self._icon("keyboard", C_SECONDARY_TEXT, 16))
+        self._sync_mode_controls()
         self._set_status(status_text)
 
     def _apply_event_hotkey(self, combo: str) -> None:
         self._capturing_hotkey = False
         self._capture_token += 1
         combo = self.settings.set_event_hotkey(combo)
-        self.btn_event.configure(text=f"事件 ({combo})")
-        self.btn_hotkey.configure(image=self._icon("keyboard", C_SECONDARY_TEXT, 16))
+        self._sync_mode_controls()
         self._set_status(f"事件快捷键已设为 {combo}")
 
     def _mark_event(self) -> None:
@@ -881,12 +965,220 @@ class HostApp(ctk.CTk):
     def _set_status(self, text: str) -> None:
         self.lbl_status.configure(text=text)
 
+    # ================= action recognition (display only) =================
+
+    def _action_running(self) -> bool:
+        worker = self.action_worker
+        return worker is not None and worker.running
+
+    def _style_chip(self, chip, active: bool, active_bg: str, active_fg: str) -> None:
+        chip.configure(
+            fg_color=active_bg if active else C_PILL,
+            text_color=active_fg if active else C_MUTED,
+        )
+
+    def _configure_mode_button(self, btn, text: str, icon_name: str, enabled: bool,
+                               kind: str, tooltip: str) -> None:
+        styles = {
+            "record": ("#047857", "#065F46"),
+            "action": (C_VIOLET, "#5B21B6"),
+            "stop": ("#DC2626", "#B91C1C"),
+            "disabled": (C_SECONDARY, C_SECONDARY),
+        }
+        fg, hover = styles.get(kind, styles["disabled"])
+        btn.configure(
+            state="normal" if enabled else "disabled",
+            text=text,
+            image=self._icon(icon_name, "#FFFFFF" if enabled else C_FAINT, 17),
+            compound="left",
+            fg_color=fg, hover_color=hover,
+            text_color="#FFFFFF", text_color_disabled=C_FAINT,
+        )
+        self._set_tooltip(btn, tooltip)
+
+    def _sync_mode_controls(self) -> None:
+        listening = bool(self.receiver.running)
+        recording = self.recorder is not None and self.recorder.active
+        recognizing = self._action_running()
+        model_ok = self.action_model is not None
+
+        if listening:
+            self.btn_listen.configure(
+                text="停止", image=self._icon("stop", "#FFFFFF", 18),
+                fg_color="#DC2626", hover_color="#B91C1C",
+            )
+            self._set_tooltip(self.btn_listen, "停止监听（同时停止录制/识别）")
+        else:
+            self.btn_listen.configure(
+                text="监听", image=self._icon("broadcast", "#FFFFFF", 18),
+                fg_color=C_BLUE, hover_color=C_BLUE_HOVER,
+            )
+            self._set_tooltip(self.btn_listen, "开始监听")
+        input_state = "disabled" if listening else "normal"
+        for widget in (self.seg_mode, self.ent_host, self.ent_port):
+            try:
+                widget.configure(state=input_state)
+            except Exception:
+                pass
+
+        if recording:
+            self._configure_mode_button(
+                self.btn_record, "停止录制", "stop", True, "stop", "停止录制"
+            )
+        elif not listening:
+            self._configure_mode_button(
+                self.btn_record, "录制", "record", False, "disabled", "先开始监听"
+            )
+        elif recognizing:
+            self._configure_mode_button(
+                self.btn_record, "录制", "record", False, "disabled", "识别中不可用"
+            )
+        else:
+            self._configure_mode_button(
+                self.btn_record, "录制", "record", True, "record", "开始录制"
+            )
+
+        if recognizing:
+            self._configure_mode_button(
+                self.btn_action, "停止识别", "stop", True, "stop", "停止动作识别"
+            )
+        elif not model_ok:
+            self._configure_mode_button(
+                self.btn_action, "识别", "activity", False, "disabled", "模型未加载"
+            )
+        elif not listening:
+            self._configure_mode_button(
+                self.btn_action, "识别", "activity", False, "disabled", "先开始监听"
+            )
+        elif recording:
+            self._configure_mode_button(
+                self.btn_action, "识别", "activity", False, "disabled", "录制中不可用"
+            )
+        else:
+            self._configure_mode_button(
+                self.btn_action, "识别", "activity", True, "action", "开始动作识别"
+            )
+
+        # Recording-only options are disabled while recognizing.
+        try:
+            self.chk_autoload.configure(state="disabled" if recognizing else "normal")
+        except Exception:
+            pass
+        hotkey_enabled = not recognizing
+        self.btn_hotkey.configure(
+            state="normal" if hotkey_enabled else "disabled",
+            fg_color=C_SECONDARY, hover_color=C_SECONDARY_HOVER,
+            image=self._icon("keyboard", C_SECONDARY_TEXT if hotkey_enabled else C_FAINT, 15),
+        )
+        self._set_tooltip(self.btn_hotkey, "设置事件快捷键" if hotkey_enabled else "识别中不可用")
+        event_enabled = recording and not recognizing and not self._capturing_hotkey
+        event_text = "按键…" if self._capturing_hotkey else self.settings.event_hotkey
+        if event_enabled:
+            self.btn_event.configure(
+                state="normal", text=event_text,
+                image=self._icon("flag", C_SECONDARY_TEXT, 14), compound="left",
+                fg_color=C_SECONDARY, hover_color=C_SECONDARY_HOVER,
+                text_color=C_SECONDARY_TEXT, text_color_disabled=C_FAINT,
+            )
+            self._set_tooltip(self.btn_event, "标记事件（当前快捷键）")
+        else:
+            self.btn_event.configure(
+                state="disabled", text=event_text,
+                image=self._icon("flag", C_FAINT, 14), compound="left",
+                fg_color=C_SECONDARY, hover_color=C_SECONDARY,
+                text_color_disabled=C_FAINT,
+            )
+            self._set_tooltip(self.btn_event, "识别中不可用" if recognizing else "录制中可用")
+
+        self._style_chip(self.chip_listen, listening, "#DBEAFE", "#1D4ED8")
+        self._style_chip(self.chip_record, recording, "#FEE2E2", "#B91C1C")
+        self._style_chip(self.chip_action, recognizing, "#EDE9FE", "#6D28D9")
+
+    def _set_action_display(self, state: str, pred: Optional[ActionPrediction] = None) -> None:
+        if state == "active" and pred is not None:
+            color = self.action_colors.get(pred.label, C_TEXT)
+            self.lbl_action.configure(text=pred.label, text_color=color)
+            self.lbl_action_conf.configure(text=f"{pred.confidence * 100:.0f}%", text_color=C_MUTED)
+            probs = pred.probabilities
+            for i, name in enumerate(self.action_classes):
+                p = float(probs[i]) if i < len(probs) else 0.0
+                w = self.action_prob_widgets.get(name)
+                if w is None:
+                    continue
+                w["pct"].configure(text=f"{p * 100:.0f}%")
+                w["bar"].configure(progress_color=w["color"] if p >= 0.005 else C_PILL)
+                w["bar"].set(max(0.0, min(1.0, p)))
+            return
+        # inactive / waiting / reset
+        self.lbl_action.configure(
+            text="…" if state == "waiting" else "—",
+            text_color=C_MUTED if state == "waiting" else C_FAINT,
+        )
+        self.lbl_action_conf.configure(text="", text_color=C_MUTED)
+        for name in self.action_classes:
+            w = self.action_prob_widgets.get(name)
+            if w is None:
+                continue
+            w["pct"].configure(text="–" if state == "waiting" else "0%")
+            w["bar"].configure(progress_color=C_PILL)
+            w["bar"].set(0.0)
+
+    def _update_action_display(self) -> None:
+        worker = self.action_worker
+        if worker is None:
+            return
+        seq, pred = worker.snapshot()
+        if pred is not None and seq != self._action_display_seq:
+            self._action_display_seq = seq
+            self._set_action_display("active", pred)
+
+    def _toggle_action_recognition(self) -> None:
+        if self._action_running():
+            self._stop_action_recognition()
+            return
+        if not self.receiver.running:
+            self._set_status("先开始监听")
+            return
+        if self.recorder is not None and self.recorder.active:
+            self._set_status("录制中不能开启识别")
+            return
+        if self.action_model is None:
+            self._set_status("动作识别模型未加载")
+            return
+        if self._capturing_hotkey:
+            self._cancel_capture_hotkey("已取消改键")
+        worker = ActionWorker(self.action_model)
+        worker.start()
+        self.action_worker = worker
+        self._action_display_seq = -1
+        self._set_action_display("waiting")
+        self._sync_mode_controls()
+        self._set_status("动作识别已开启")
+
+    def _stop_action_recognition(self, status_text: Optional[str] = "已停止识别") -> None:
+        worker = self.action_worker
+        self.action_worker = None
+        if worker is not None:
+            worker.stop()
+        self._action_display_seq = -1
+        self._set_action_display("off")
+        self._sync_mode_controls()
+        if status_text is not None:
+            self._set_status(status_text)
+
+    # ================= receiver / recording =================
+
+    def _set_status(self, text: str) -> None:
+        self.lbl_status.configure(text=text)
+
     def _toggle_listen(self) -> None:
         if self.receiver.running:
             if self.recorder is not None and self.recorder.active:
                 self._stop_recording(autoload=False)
+            if self._action_running():
+                self._stop_action_recognition(status_text=None)
             self.receiver.stop()
-            self._set_listen_controls(False)
+            self._sync_mode_controls()
             self._set_status("已停止监听")
             self._update_periodic_ui(force=True)
             return
@@ -906,32 +1198,14 @@ class HostApp(ctk.CTk):
             return
         self.parser.reset()
         self._clear_live()
+        self._action_display_seq = -1
+        self._set_action_display("off")
         self.last_chunk_wall = 0.0
-        self._set_listen_controls(True)
+        self._sync_mode_controls()
         bound_host, bound_port = self.receiver.bound_address()
         self._set_status(f"开始监听 {mode} {bound_host}:{bound_port}")
         self._start_firewall_ensure(port, manual=False)
         self._update_periodic_ui(force=True)
-
-    def _set_listen_controls(self, listening: bool) -> None:
-        if listening:
-            self.btn_listen.configure(text="停止", image=self._icon("stop", "#FFFFFF", 18),
-                                      fg_color="#DC2626", hover_color="#B91C1C")
-            try:
-                self.seg_mode.configure(state="disabled")
-                self.ent_host.configure(state="disabled")
-                self.ent_port.configure(state="disabled")
-            except Exception:
-                pass
-        else:
-            self.btn_listen.configure(text="监听", image=self._icon("broadcast", "#FFFFFF", 18),
-                                      fg_color=C_BLUE, hover_color=C_BLUE_HOVER)
-            try:
-                self.seg_mode.configure(state="normal")
-                self.ent_host.configure(state="normal")
-                self.ent_port.configure(state="normal")
-            except Exception:
-                pass
 
     def _clear_live(self) -> None:
         self.live_t.clear()
@@ -948,8 +1222,13 @@ class HostApp(ctk.CTk):
             self._stop_recording()
             return
         if not self.receiver.running:
-            self._set_status("请先开始监听")
+            self._set_status("先开始监听")
             return
+        if self._action_running():
+            self._set_status("识别中不能开启录制")
+            return
+        if self._capturing_hotkey:
+            self._cancel_capture_hotkey("已取消改键")
         rec = SessionRecorder(SESSIONS_DIR, self.receiver.mode, self.receiver.host, self.receiver.port)
         try:
             folder = rec.start()
@@ -957,8 +1236,7 @@ class HostApp(ctk.CTk):
             messagebox.showerror("录制失败", f"无法创建会话文件: {exc}")
             return
         self.recorder = rec
-        self.btn_record.configure(text="停止", image=self._icon("stop", "#FFFFFF", 18),
-                                  fg_color="#DC2626", hover_color="#B91C1C")
+        self._sync_mode_controls()
         self._set_status(f"开始录制 → {folder.name}")
         self._update_periodic_ui(force=True)
 
@@ -968,13 +1246,11 @@ class HostApp(ctk.CTk):
             return
         folder = rec.stop()
         self.recorder = None
-        self.btn_record.configure(text="录制", image=self._icon("record", "#FFFFFF", 18),
-                                  fg_color="#047857", hover_color="#065F46")
+        self._sync_mode_controls()
         self._refresh_sessions()
         if folder is not None:
             self.last_saved_dir = folder
             meta = folder / "raw.csv"
-            self.lbl_rec_info.configure(text=f"已保存 {folder.name}\n{rec.sample_count:,} 样本 · {rec.duration_ms / 1000.0:.1f} s")
             self._set_status(f"录制完成 → {folder.name}")
             do_load = self.var_autoload.get() if autoload is None else autoload
             if do_load and meta.exists():
@@ -1079,7 +1355,26 @@ class HostApp(ctk.CTk):
                 self.last_sample = samples[-1]
                 if self.recorder is not None and self.recorder.active:
                     self.recorder.write(samples)
+                if self._action_running() and self.action_worker is not None:
+                    self.action_worker.feed(samples)
                 self.live_dirty = True
+
+            # Handle worker failure/exit and pull the latest prediction.
+            if self.action_worker is not None and not self._action_running():
+                worker = self.action_worker
+                err = worker.error
+                self.action_worker = None
+                try:
+                    worker.stop()
+                except Exception:
+                    pass
+                self._action_display_seq = -1
+                self._set_action_display("off")
+                self._sync_mode_controls()
+                self._set_status("动作识别出错" + (f"：{err}" if err else ""))
+            elif self._action_running():
+                self._update_action_display()
+
             now_ms = int(time.time() * 1000)
             while self.hz_times and now_ms - self.hz_times[0] > 2000:
                 self.hz_times.popleft()
@@ -1092,42 +1387,21 @@ class HostApp(ctk.CTk):
 
     def _update_periodic_ui(self, force: bool = False) -> None:
         rx = self.receiver
-        now = time.time()
         stats = self.parser.stats
         hz = len(self.hz_times) / 2.0
-
-        if not rx.running:
-            recv_text, recv_color = "未监听", C_MUTED
-        elif rx.mode == "TCP" and not rx.tcp_connected:
-            recv_text, recv_color = "TCP 等待连接", C_AMBER
-        elif now - self.last_chunk_wall < 1.5:
-            recv_text, recv_color = ("UDP 接收中" if rx.mode == "UDP" else "TCP 接收中"), C_GREEN
-        else:
-            recv_text, recv_color = ("UDP 监听中" if rx.mode == "UDP" else "TCP 监听中"), C_CYAN
-        self.lbl_recv_pill.configure(text=recv_text, text_color=recv_color)
-
         rec_active = self.recorder is not None and self.recorder.active
-        if rec_active and self.recorder is not None:
-            dur = self.recorder.duration_ms / 1000.0
-            self.lbl_rec_pill.configure(text=f"● 录制中 {int(dur) // 60:02d}:{int(dur) % 60:02d}", text_color=C_RED)
-            self.lbl_rec_info.configure(
-                text=f"{self.recorder.session_name}\n{self.recorder.sample_count:,} 样本 · {dur:.1f} s · 事件 {self.recorder.event_count} 个"
-            )
-        else:
-            self.lbl_rec_pill.configure(text="未录制", text_color=C_MUTED)
+        recognizing = self._action_running()
+
+        self._style_chip(self.chip_listen, rx.running, "#DBEAFE", "#1D4ED8")
+        self._style_chip(self.chip_record, rec_active, "#FEE2E2", "#B91C1C")
+        self._style_chip(self.chip_action, recognizing, "#EDE9FE", "#6D28D9")
 
         if rx.running:
             host, port = rx.bound_address()
-            extra = ""
-            if rx.mode == "TCP" and rx.tcp_connected and rx.last_client:
-                extra = f" · 客户端 {rx.last_client[0]}:{rx.last_client[1]}"
-            self.lbl_net_stats.configure(
-                text=f"{rx.mode} {host}:{port} · {hz:.1f} Hz{extra}\n"
-                     f"包 {rx.packets:,} · 样本 {stats.samples:,} · 丢帧 {stats.lost_frames} · 无效行 {stats.invalid}"
+            self.lbl_status_right.configure(
+                text=f"{rx.mode} {host}:{port} · 样本 {stats.samples:,} · {hz:.1f} Hz"
             )
-            self.lbl_status_right.configure(text=f"{rx.mode} {host}:{port} · 样本 {stats.samples:,} · {hz:.1f} Hz")
         else:
-            self.lbl_net_stats.configure(text="未监听")
             self.lbl_status_right.configure(text="")
 
         s = self.last_sample
@@ -2164,6 +2438,13 @@ class HostApp(ctk.CTk):
     # ================= shutdown =================
 
     def _on_close(self) -> None:
+        try:
+            worker = self.action_worker
+            self.action_worker = None
+            if worker is not None:
+                worker.stop()
+        except Exception:
+            pass
         try:
             if self.recorder is not None and self.recorder.active:
                 self.recorder.stop()
