@@ -28,7 +28,7 @@ import tkinter as tk
 from collections import deque
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
-from typing import List, Optional, Tuple
+from typing import List, Optional, Sequence, Tuple
 
 import customtkinter as ctk
 import matplotlib
@@ -47,7 +47,7 @@ from .config import (  # noqa: E402
 from . import firewall  # noqa: E402
 from .action import (  # noqa: E402
     DEFAULT_ACTION_CLASSES, DEFAULT_ACTION_COLORS, ActionModel, ActionPrediction,
-    ActionWorker, load_action_model,
+    ActionWorker, load_action_model, normalized_percentages,
 )
 from .labels import LabelStore  # noqa: E402
 from .network_info import format_lan_hint  # noqa: E402
@@ -144,6 +144,55 @@ def auto_range(values: np.ndarray) -> float:
     return float(np.ceil(target * 20.0) / 20.0)
 
 
+class DonutGauge(tk.Canvas):
+    """Single multi-segment probability ring with a centered current label."""
+
+    def __init__(self, master, size: int, ring_width: int, bg: str, track: str,
+                 name_font, conf_font, segments: int = 4) -> None:
+        super().__init__(master, width=size, height=size, bg=bg, highlightthickness=0, bd=0)
+        self._size = size
+        margin = ring_width / 2.0 + 1.0
+        self._bbox = (margin, margin, size - margin, size - margin)
+        self.create_arc(
+            *self._bbox, start=90, extent=359.9, style="arc", outline=track, width=ring_width,
+        )
+        self._segments = [
+            self.create_arc(
+                *self._bbox, start=90, extent=0.0, style="arc", outline=track,
+                width=ring_width, state="hidden",
+            )
+            for _ in range(max(1, int(segments)))
+        ]
+        self._name = self.create_text(
+            size / 2.0, size * 0.42, text="—", font=name_font, fill=C_FAINT,
+        )
+        self._conf = self.create_text(
+            size / 2.0, size * 0.61, text="", font=conf_font, fill=C_MUTED,
+        )
+
+    def set_state(self, probs: Sequence[float], colors: Sequence[str], name: str,
+                  name_color: str, conf: str, active: bool) -> None:
+        values = [max(0.0, float(p)) for p in probs] if active else []
+        total = sum(values)
+        angle = 90.0
+        for i, item in enumerate(self._segments):
+            share = (values[i] / total) if (i < len(values) and total > 0) else 0.0
+            if share > 0.002:
+                extent = -(359.9 if share >= 0.9995 else 360.0 * share)
+                color = colors[i] if i < len(colors) else C_MUTED
+                self.itemconfigure(
+                    item, state="normal", start=angle, extent=extent, outline=color,
+                )
+                angle += extent
+            else:
+                self.itemconfigure(item, state="hidden")
+        self.itemconfigure(self._name, text=name, fill=name_color)
+        self.itemconfigure(self._conf, text=conf, fill=C_MUTED)
+
+    def center_text(self) -> Tuple[str, str]:
+        return self.itemcget(self._name, "text"), self.itemcget(self._conf, "text")
+
+
 class HostApp(ctk.CTk):
     def __init__(self, auto_firewall: bool = True, action_model_dir: Optional[Path] = None) -> None:
         super().__init__()
@@ -181,6 +230,7 @@ class HostApp(ctk.CTk):
             self.action_colors = dict(DEFAULT_ACTION_COLORS)
 
         ui_scale = self._get_ui_scale()
+        self.ui_scale = ui_scale
         self.fig_dpi = max(100, int(round(100 * ui_scale)))
         self._apply_adaptive_geometry(ui_scale)
 
@@ -194,7 +244,9 @@ class HostApp(ctk.CTk):
         self.f_mono = ctk.CTkFont(family="Consolas", size=11)
         self.f_mono_big = ctk.CTkFont(family="Consolas", size=19, weight="bold")
         self.f_mono_mid = ctk.CTkFont(family="Consolas", size=14, weight="bold")
-        self.f_action = ctk.CTkFont(family=FONT_UI, size=20, weight="bold")
+        self.f_donut_name = ctk.CTkFont(family=FONT_UI, size=15, weight="bold")
+        self.f_donut_conf = ctk.CTkFont(family="Consolas", size=12, weight="bold")
+        self.f_ring = ctk.CTkFont(family="Consolas", size=10, weight="bold")
 
         # ---- core state ----
         SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
@@ -527,8 +579,45 @@ class HostApp(ctk.CTk):
         )
         self.btn_hotkey.grid(row=0, column=2, sticky="e")
 
+        # --- 动作识别（仅识别开启时显示，位于会话上方）---
+        self.card_action = self._side_card(side, "动作识别")
+        ring_area = ctk.CTkFrame(self.card_action, fg_color="transparent")
+        ring_area.pack(fill="x", padx=8, pady=(2, 8))
+        ring_area.grid_columnconfigure(0, weight=1)
+        ring_area.grid_columnconfigure(2, weight=1)
+        ring_px = max(90, int(round(112 * self.ui_scale)))
+        ring_w = max(8, int(round(11 * self.ui_scale)))
+        self.donut = DonutGauge(
+            ring_area, size=ring_px, ring_width=ring_w, bg=C_PANEL_ALT, track=C_PILL,
+            name_font=self.f_donut_name, conf_font=self.f_donut_conf,
+            segments=len(self.action_classes),
+        )
+        self.donut.grid(row=0, column=1, rowspan=3, padx=2, pady=2)
+        self.action_legend: dict = {}
+        legend_slots = [(0, 0, "e"), (0, 2, "w"), (2, 0, "e"), (2, 2, "w")]
+        for i, name in enumerate(self.action_classes):
+            row, col, sticky = legend_slots[i % len(legend_slots)]
+            color = self.action_colors.get(name, C_MUTED)
+            box = ctk.CTkFrame(ring_area, fg_color="transparent")
+            box.grid(
+                row=row, column=col, sticky=sticky,
+                padx=((0, 4) if col == 0 else (4, 0)),
+                pady=((6, 0) if row == 0 else (0, 6)),
+            )
+            ctk.CTkLabel(
+                box, text=name, font=self.f_tiny, text_color=color, anchor=sticky,
+            ).pack(anchor=sticky)
+            pct = ctk.CTkLabel(
+                box, text="0%", font=self.f_ring, text_color=C_MUTED, anchor=sticky,
+            )
+            pct.pack(anchor=sticky)
+            self.action_legend[name] = {"pct": pct, "color": color}
+        self.card_action.pack_forget()
+        self._action_card_visible = False
+
         # --- 会话 ---
-        card = self._side_card(side, "会话")
+        self.card_sessions = self._side_card(side, "会话")
+        card = self.card_sessions
         self.session_list = tk.Listbox(
             card, height=7, bg="#FFFFFF", fg="#1E293B", selectbackground="#DBEAFE",
             selectforeground="#1D4ED8", highlightthickness=1, highlightbackground=C_BORDER,
@@ -559,55 +648,13 @@ class HostApp(ctk.CTk):
     # ---------------- live tab ----------------
     def _build_live_tab(self, tab) -> None:
         tab.grid_columnconfigure(0, weight=1)
-        tab.grid_rowconfigure(2, weight=1)
-
-        # --- action recognition readout (display only) ---
-        rec_card = ctk.CTkFrame(
-            tab, fg_color=C_PANEL_ALT, corner_radius=14, border_width=1, border_color=C_BORDER,
-        )
-        rec_card.grid(row=0, column=0, sticky="ew", padx=10, pady=(6, 8))
-        rec_card.grid_columnconfigure(1, weight=1)
-        left = ctk.CTkFrame(rec_card, fg_color="transparent")
-        left.grid(row=0, column=0, sticky="w", padx=(14, 12), pady=7)
-        ctk.CTkLabel(left, text="当前动作", font=self.f_tiny, text_color=C_MUTED, anchor="w").pack(anchor="w")
-        val_row = ctk.CTkFrame(left, fg_color="transparent")
-        val_row.pack(anchor="w", pady=(1, 0))
-        self.lbl_action = ctk.CTkLabel(
-            val_row, text="—", font=self.f_action, text_color=C_FAINT, anchor="w",
-        )
-        self.lbl_action.pack(side="left")
-        self.lbl_action_conf = ctk.CTkLabel(
-            val_row, text="", font=self.f_mono_mid, text_color=C_MUTED, anchor="w", width=54,
-        )
-        self.lbl_action_conf.pack(side="left", padx=(8, 0), pady=(5, 0))
-
-        probs_frame = ctk.CTkFrame(rec_card, fg_color="transparent")
-        probs_frame.grid(row=0, column=1, sticky="ew", padx=(0, 12), pady=8)
-        self.action_prob_widgets: dict = {}
-        for i, name in enumerate(self.action_classes):
-            probs_frame.grid_columnconfigure(i, weight=1, uniform="prob")
-            col = ctk.CTkFrame(probs_frame, fg_color="transparent")
-            col.grid(row=0, column=i, sticky="ew", padx=(0 if i == 0 else 8, 0))
-            color = self.action_colors.get(name, "#64748B")
-            head = ctk.CTkFrame(col, fg_color="transparent")
-            head.pack(fill="x")
-            ctk.CTkLabel(
-                head, text=name, font=self.f_tiny, text_color=color, anchor="w",
-            ).pack(side="left")
-            pct = ctk.CTkLabel(head, text="0%", font=self.f_tiny, text_color=C_MUTED, anchor="e")
-            pct.pack(side="right")
-            bar = ctk.CTkProgressBar(
-                col, height=6, corner_radius=3, fg_color=C_PILL, progress_color=color,
-            )
-            bar.set(0.0)
-            bar.pack(fill="x", pady=(3, 0))
-            self.action_prob_widgets[name] = {"pct": pct, "bar": bar, "color": color}
+        tab.grid_rowconfigure(1, weight=1)
 
         # --- compact live stats strip ---
         stats = ctk.CTkFrame(
             tab, fg_color=C_PANEL_ALT, corner_radius=12, border_width=1, border_color=C_BORDER,
         )
-        stats.grid(row=1, column=0, sticky="ew", padx=10, pady=(0, 8))
+        stats.grid(row=0, column=0, sticky="ew", padx=10, pady=(6, 8))
         specs = [
             ("mag", "|a| (g)", C_CYAN), ("x", "X (g)", C_CYAN), ("y", "Y (g)", C_GREEN),
             ("z", "Z (g)", C_VIOLET), ("hz", "速率", C_AMBER), ("n", "样本", C_MUTED),
@@ -631,7 +678,7 @@ class HostApp(ctk.CTk):
         plot_card = ctk.CTkFrame(
             tab, fg_color=C_PLOT_BG, corner_radius=14, border_width=1, border_color=C_BORDER,
         )
-        plot_card.grid(row=2, column=0, sticky="nsew", padx=10, pady=(0, 10))
+        plot_card.grid(row=1, column=0, sticky="nsew", padx=10, pady=(0, 10))
         self.live_plot_card = plot_card
         self.live_fig = Figure(figsize=(8, 4.4), dpi=self.fig_dpi, facecolor=C_PLOT_BG)
         self.live_axes = list(self.live_fig.subplots(3, 1, sharex=True))
@@ -1097,38 +1144,49 @@ class HostApp(ctk.CTk):
             )
             self._set_tooltip(self.btn_event, "识别中不可用" if recognizing else "录制中可用")
 
+        if recognizing and not self._action_card_visible:
+            self.card_action.pack(fill="x", padx=10, pady=(10, 0), before=self.card_sessions)
+            self._action_card_visible = True
+        elif not recognizing and self._action_card_visible:
+            self.card_action.pack_forget()
+            self._action_card_visible = False
+
         self._style_chip(self.chip_listen, "broadcast", listening, "#DBEAFE", "#1D4ED8", "监听")
         self._style_chip(self.chip_record, "record", recording, "#FEE2E2", "#B91C1C", "录制")
         self._style_chip(self.chip_action, "activity", recognizing, "#EDE9FE", "#6D28D9", "识别")
 
     def _set_action_display(self, state: str, pred: Optional[ActionPrediction] = None) -> None:
+        colors = [self.action_colors.get(n, C_MUTED) for n in self.action_classes]
         if state == "active" and pred is not None:
+            n = len(self.action_classes)
+            raw = [
+                max(0.0, float(pred.probabilities[i])) if i < len(pred.probabilities) else 0.0
+                for i in range(n)
+            ]
+            total = sum(raw)
+            probs = [p / total for p in raw] if total > 0 else [0.0] * n
+            pct_ints = normalized_percentages(probs)
+            label_idx = int(pred.label_index) if 0 <= int(pred.label_index) < n else 0
+            if total > 0 and n:
+                label_idx = int(max(range(n), key=lambda i: probs[i]))
             color = self.action_colors.get(pred.label, C_TEXT)
-            self.lbl_action.configure(text=pred.label, text_color=color)
-            self.lbl_action_conf.configure(text=f"{pred.confidence * 100:.0f}%", text_color=C_MUTED)
-            probs = pred.probabilities
+            self.donut.set_state(
+                probs, colors, pred.label, color, f"{pct_ints[label_idx]}%", True,
+            )
             for i, name in enumerate(self.action_classes):
-                p = float(probs[i]) if i < len(probs) else 0.0
-                w = self.action_prob_widgets.get(name)
-                if w is None:
-                    continue
-                w["pct"].configure(text=f"{p * 100:.0f}%")
-                w["bar"].configure(progress_color=w["color"] if p >= 0.005 else C_PILL)
-                w["bar"].set(max(0.0, min(1.0, p)))
+                entry = self.action_legend.get(name)
+                if entry is not None:
+                    entry["pct"].configure(text=f"{pct_ints[i]}%")
             return
         # inactive / waiting / reset
-        self.lbl_action.configure(
-            text="…" if state == "waiting" else "—",
-            text_color=C_MUTED if state == "waiting" else C_FAINT,
+        self.donut.set_state(
+            [], colors, "…" if state == "waiting" else "—",
+            C_MUTED if state == "waiting" else C_FAINT, "", False,
         )
-        self.lbl_action_conf.configure(text="", text_color=C_MUTED)
         for name in self.action_classes:
-            w = self.action_prob_widgets.get(name)
-            if w is None:
-                continue
-            w["pct"].configure(text="–" if state == "waiting" else "0%")
-            w["bar"].configure(progress_color=C_PILL)
-            w["bar"].set(0.0)
+            entry = self.action_legend.get(name)
+            if entry is not None:
+                entry["pct"].configure(text="–" if state == "waiting" else "0%")
 
     def _update_action_display(self) -> None:
         worker = self.action_worker

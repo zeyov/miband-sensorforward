@@ -18,7 +18,7 @@ for p in (str(HOST_ROOT), str(REPO_ROOT)):
 
 from sensor_host.action import (  # noqa: E402
     DEFAULT_ACTION_CLASSES, ActionModel, ActionWorker, StreamingWindowEncoder,
-    load_action_model,
+    load_action_model, normalized_percentages,
 )
 from sensor_host.config import ACTION_MODEL_DIR  # noqa: E402
 from sensor_host.protocol import Sample  # noqa: E402
@@ -100,6 +100,21 @@ class StreamingEncoderTests(unittest.TestCase):
         self.assertEqual(enc.frame_count, 0)
 
 
+class NormalizationTests(unittest.TestCase):
+    def test_integer_percentages_sum_to_100(self) -> None:
+        self.assertEqual(normalized_percentages([1, 1, 1, 1]), [25, 25, 25, 25])
+        self.assertEqual(normalized_percentages([3, 1, 6]), [30, 10, 60])
+        # Unnormalized inputs are normalized first.
+        self.assertEqual(normalized_percentages([0.3, 0.1, 0.6]), [30, 10, 60])
+        # Largest-remainder rounding still sums to 100.
+        p = normalized_percentages([0.335, 0.335, 0.33])
+        self.assertEqual(sum(p), 100)
+        self.assertEqual(p[0] + p[1] - p[2], 34)  # two 33.5s round up, 33 stays
+        self.assertEqual(normalized_percentages([0.001, 0.999]), [0, 100])
+        self.assertEqual(normalized_percentages([0.0, 0.0, 0.0, 0.0]), [0, 0, 0, 0])
+        self.assertEqual(normalized_percentages([]), [])
+
+
 class ModelRuntimeTests(unittest.TestCase):
     def test_missing_model_dir_fails_cleanly(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -152,6 +167,8 @@ class ModelRuntimeTests(unittest.TestCase):
             self.assertEqual(pred.probabilities.shape, (len(model.classes),))
             self.assertGreaterEqual(pred.confidence, 0.0)
             self.assertLessEqual(pred.confidence, 1.0)
+            self.assertAlmostEqual(float(pred.probabilities.sum()), 1.0, places=5)
+            self.assertAlmostEqual(pred.confidence, float(pred.probabilities.max()), places=5)
             self.assertIsNone(worker.error)
         finally:
             worker.stop()

@@ -36,6 +36,24 @@ DEFAULT_ACTION_COLORS: Dict[str, str] = {
 MODEL_FORMAT_PREFIX = "sensor-forward-action"
 
 
+def normalized_percentages(probs: Sequence[float]) -> List[int]:
+    """Normalize probabilities and round to integer percentages summing to 100."""
+    n = len(probs)
+    if n == 0:
+        return []
+    values = [max(0.0, float(p)) for p in probs]
+    total = sum(values)
+    if total <= 0:
+        return [0] * n
+    raw = [v / total * 100.0 for v in values]
+    floors = [int(math.floor(x)) for x in raw]
+    remainder = 100 - sum(floors)
+    order = sorted(range(n), key=lambda i: raw[i] - floors[i], reverse=True)
+    for i in order[:max(0, remainder)]:
+        floors[i] += 1
+    return floors
+
+
 class ActionModel:
     """TorchScript fold ensemble + model/preprocessing metadata."""
 
@@ -313,9 +331,12 @@ class ActionWorker:
                     continue
                 probs = self.model.predict_proba(window[None, :, :])[0]
                 if smooth is None:
-                    smooth = probs.copy()
+                    smooth = probs.astype(np.float64).copy()
                 else:
                     smooth = self._ema_alpha * probs + (1.0 - self._ema_alpha) * smooth
+                total = float(smooth.sum())
+                if total > 0:
+                    smooth = smooth / total
                 idx = int(np.argmax(smooth))
                 pred = ActionPrediction(
                     label=self.model.classes[idx],
@@ -343,6 +364,7 @@ __all__ = [
     "ActionWorker",
     "StreamingWindowEncoder",
     "load_action_model",
+    "normalized_percentages",
     "DEFAULT_ACTION_CLASSES",
     "DEFAULT_ACTION_COLORS",
 ]
