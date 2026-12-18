@@ -516,8 +516,9 @@ def build_report_md(config: Dict[str, object], metrics: Dict[str, object]) -> st
     if skipped:
         lines.append("- 被跳过的折是因为训练集中缺少留出会话包含的类别（没有对应类别样本）；"
                      "这些折模型不参与实时集成的概率平均。")
+    coverage = "（本次汇总覆盖全部四类）。" if not missing_oof else "；没有测试样本的类别见上方“注意”。"
     lines.append("- 留出会话通常只包含一个旋转方向（顺时针或逆时针），因此单折和汇总的 macro-F1 "
-                 "只在有真实样本的类别上平均；没有测试样本的类别见上方“注意”。")
+                 "只在有真实样本的类别上平均" + coverage)
     lines.append("- 窗口多数标签口径衡量窗口分类本身；逐帧（窗末真值）口径包含因果窗的设计延迟："
                  "动作切换后需要约 0.48 s 才达到 60% 窗占比。")
     lines.append(f"- 实时推理集成 {len(valid_folds)} 个训练好的折模型（概率平均）；"

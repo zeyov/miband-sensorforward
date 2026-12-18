@@ -54,7 +54,11 @@ android/local.properties
 dist/
 
 # ===== Local runtime data (recordings, labels, settings) =====
-host/data/
+# 录制/标注数据本地保留不入库；训练好的动作识别模型产物入库便于直接查看和使用
+host/data/*
+!host/data/models/
+host/data/models/*
+!host/data/models/action/
 tools/__pycache__/
 
 # ===== Original legacy packages (kept locally only) =====
