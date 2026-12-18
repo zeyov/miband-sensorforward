@@ -46,7 +46,7 @@ fun GestureMapScreen(state: GestureUiState) {
     val context = LocalContext.current
     val cfg = state.config
     val resumeTick = rememberResumeTick()
-    val accessibility = remember(resumeTick) { Permissions.accessibilityGranted(context) }
+    val accessibility = remember(resumeTick) { Permissions.accessibilityReady(context) }
     var mappings by remember(cfg, resumeTick) {
         mutableStateOf(cfg?.let { AppPrefs.getMappings(context, it.classes) } ?: emptyMap())
     }

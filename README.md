@@ -28,7 +28,7 @@
 ## 下载与运行
 
 - **发布包**：[GitHub Releases](https://github.com/zeyov/miband-sensorforward/releases) 提供 `sensor-forward-release.apk`（Android）与 `sensor-forward-release.rpk`（手环）。APK 与 RPK 使用同一签名证书（CN=Sensor Forward），升级前请卸载旧版本。
-- **手势控制 · 传感转发合并版 APK**：[v2.0.0 发布页](https://github.com/zeyov/miband-sensorforward/releases/tag/v2.0.0) 提供 `gesture-release.apk`。它与旧版转发 App 同包名同签名（`com.sensorforward.bridge`），直接覆盖升级即可：保留旧版实时波形、CSV 录制、UDP/TCP 转发与配置，同时新增手势识别与手机操作；手环 RPK 无需修改。
+- **手势控制 · 传感转发合并版 APK**：[v2.1.0 发布页](https://github.com/zeyov/miband-sensorforward/releases/tag/v2.1.0) 提供 `gesture-release.apk`。它与旧版转发 App、手环 RPK 同包名同签名（`com.sensorforward.bridge`），直接覆盖升级即可：保留旧版实时波形、CSV 录制、UDP/TCP 转发与配置，同时新增手势识别与手机操作；手环 RPK 无需修改。v2.1.0 将自绘灵动岛改为澎湃 OS 原生超级岛（`miui.focus.param` 焦点通知 + Android 16 Live Updates），NPU 运行库升级到与 LiteRT 2.5.0 匹配的 QAIRT 2.53.0，并修复了手势触发与无障碍动作执行。
 - **手机端**：安装 APK 并登录小米运动健康、保持手环连接。
 - **PC 上位机**（Python 3.12）：
 

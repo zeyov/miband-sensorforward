@@ -82,7 +82,7 @@ class GestureEngine(private val context: Context) : AutoCloseable {
                 return LoadOutcome(backend, source, SystemClock.elapsedRealtime() - start, null)
             } catch (t: Throwable) {
                 npuError = "${t.javaClass.simpleName}: ${t.message ?: "NPU 不可用"}"
-                android.util.Log.w("GestureEngine", "NPU unavailable: $npuError")
+                android.util.Log.w("GestureEngine", "NPU unavailable: $npuError", t)
             }
         } else {
             npuError = "需要 Android 8.0+ 才支持 NPU"

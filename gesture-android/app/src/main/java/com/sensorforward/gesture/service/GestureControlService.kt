@@ -17,6 +17,7 @@ import com.sensorforward.gesture.AppPrefs
 import com.sensorforward.gesture.AppSigning
 import com.sensorforward.gesture.GestureRepository
 import com.sensorforward.gesture.GestureUiState
+import com.sensorforward.gesture.actions.GestureAccessibilityService
 import com.sensorforward.gesture.actions.PhoneAction
 import com.sensorforward.gesture.actions.PhoneActions
 import com.sensorforward.gesture.band.WearableBandController
@@ -24,8 +25,8 @@ import com.sensorforward.gesture.model.GestureEngine
 import com.sensorforward.gesture.model.GestureModelConfig
 import com.sensorforward.gesture.model.GestureTriggerEngine
 import com.sensorforward.gesture.model.StreamingWindowEncoder
+import com.sensorforward.gesture.notification.HyperOsIsland
 import com.sensorforward.gesture.notification.NotificationHelper
-import com.sensorforward.gesture.overlay.OverlayCapsule
 import com.sensorforward.gesture.sensor.CsvRecorder
 import com.sensorforward.gesture.sensor.NetworkForwarder
 import com.sensorforward.gesture.sensor.Protocol
@@ -67,6 +68,7 @@ class GestureControlService : Service(), WearableBandController.Callback {
         const val ACTION_RECONNECT = "com.sensorforward.gesture.action.RECONNECT"
         const val EXTRA_RATE = "rate"
         private const val WATCH_INTERVAL_MS = 20
+        private const val NOTIF_REFRESH_MS = 45_000L
         val RATE_OPTIONS = listOf(20, 60, 200)
 
         private fun intent(context: Context, action: String) =
@@ -140,7 +142,6 @@ class GestureControlService : Service(), WearableBandController.Callback {
     private var band: WearableBandController? = null
     private var engine: GestureEngine? = null
     private var encoder: StreamingWindowEncoder? = null
-    private var overlay: OverlayCapsule? = null
     private val trigger = GestureTriggerEngine(stableFrames = 3, cooldownMs = 900L)
     private val ioExecutor = Executors.newSingleThreadExecutor()
     private val inferenceExecutor = Executors.newSingleThreadExecutor()
@@ -172,11 +173,13 @@ class GestureControlService : Service(), WearableBandController.Callback {
     private var modelConfig: GestureModelConfig? = null
     private var smoothProbs: FloatArray? = null
     private var lastActionText = ""
+    private var lastActionShort = ""
     private var actionHoldUntil = 0L
-    private var lastOverlayUpdate = 0L
     private var lastNotifUpdate = 0L
-    private var lastNotifTitle = ""
-    private var lastNotifSubtitle = ""
+    private var lastContent: HyperOsIsland.Content? = null
+    private var lastContentLive = false
+    private var lastNotifPostAt = 0L
+    private var lastA11yWarnAt = 0L
 
     private val ticker = object : Runnable {
         override fun run() {
@@ -197,7 +200,6 @@ class GestureControlService : Service(), WearableBandController.Callback {
             setReferenceCounted(false)
             acquire()
         }
-        overlay = OverlayCapsule(applicationContext)
         val app = applicationContext
         GestureRepository.update {
             it.copy(
@@ -235,7 +237,10 @@ class GestureControlService : Service(), WearableBandController.Callback {
                     gestureActive = true
                     resetGestureStreaming()
                     GestureRepository.update { it.copy(gestureActive = true) }
-                    if (modelReady && bandReady) configureBandStreaming()
+                    if (modelReady && bandReady) {
+                        configureBandStreaming()
+                        updateVisuals(label = null, confidence = 0f, force = true)
+                    }
                 } else if (!want && gestureActive) {
                     disarmGesture()
                 }
@@ -245,7 +250,10 @@ class GestureControlService : Service(), WearableBandController.Callback {
                 if (!gestureActive) resetGestureStreaming()
                 gestureActive = true
                 GestureRepository.update { it.copy(gestureActive = true, message = "") }
-                if (modelReady && bandReady) configureBandStreaming()
+                if (modelReady && bandReady) {
+                    configureBandStreaming()
+                    updateVisuals(label = null, confidence = 0f, force = true)
+                }
             }
             ACTION_DISARM -> {
                 AppPrefs.setServiceEnabled(this, false)
@@ -276,7 +284,17 @@ class GestureControlService : Service(), WearableBandController.Callback {
     }
 
     private fun ensureForeground(subtitle: String) {
-        val notification = NotificationHelper.build(this, "手势控制", subtitle)
+        val content = lastContent ?: HyperOsIsland.Content(
+            title = if (gestureActive) "手势待机" else "手势控制",
+            detail = subtitle,
+            tail = "",
+            colorHex = HyperOsIsland.Content.DEFAULT_COLOR,
+        )
+        val live = if (lastContent != null) lastContentLive else gestureActive
+        val notification = NotificationHelper.build(this, content, live)
+        lastContent = content
+        lastContentLive = live
+        lastNotifPostAt = SystemClock.elapsedRealtime()
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                 startForeground(
@@ -350,7 +368,16 @@ class GestureControlService : Service(), WearableBandController.Callback {
                     GestureRepository.update {
                         it.copy(modelReady = false, backend = "不可用", message = "模型加载失败：${error ?: "未知错误"}")
                     }
-                    updateNotificationNow("模型加载失败", "请检查模型文件或在模型页恢复内置模型")
+                    publish(
+                        HyperOsIsland.Content(
+                            title = "模型加载失败",
+                            detail = "请检查模型文件或在模型页恢复内置模型",
+                            tail = "模型错误",
+                            colorHex = "#EF4444",
+                        ),
+                        live = gestureActive,
+                        force = true,
+                    )
                     return@post
                 }
                 val cfg = eng.config
@@ -370,6 +397,11 @@ class GestureControlService : Service(), WearableBandController.Callback {
                     outcome.fallbackReason != null && !usedFallbackBundled -> "NPU 不可用，已回退 CPU"
                     usedFallbackBundled -> "自定义模型无效，已恢复内置模型"
                     else -> ""
+                }
+                if (outcome.fallbackReason != null && !usedFallbackBundled) {
+                    log("NPU 不可用，已回退 CPU：${outcome.fallbackReason}")
+                } else if (outcome.backend.contains("NPU")) {
+                    log("模型已加载：${outcome.backend} 加速")
                 }
                 GestureRepository.update {
                     it.copy(
@@ -398,7 +430,7 @@ class GestureControlService : Service(), WearableBandController.Callback {
             if (active && gestureActive && bandReady && modelReady && controller.isReady()) {
                 controller.send(Protocol.command("start"))
                 GestureRepository.update { it.copy(watchRunning = true, watchIntervalMs = WATCH_INTERVAL_MS) }
-                updateNotificationNow("手势待机", "监听中 · 等待手势")
+                updateVisuals(label = null, confidence = 0f, force = true)
             }
         }, 200L)
     }
@@ -420,13 +452,13 @@ class GestureControlService : Service(), WearableBandController.Callback {
             runCatching { band?.sendQuiet(Protocol.command("stop")) }
         }
         resetGestureStreaming()
-        runCatching { overlay?.hide() }
         lastActionText = ""
+        lastActionShort = ""
         GestureRepository.update {
             it.copy(
                 gestureActive = false,
                 probabilities = emptyList(), topLabel = "待机", topConfidence = 0f,
-                lastAction = "", overlayActive = false,
+                lastAction = "",
             )
         }
         updateIdleNotification(force = true)
@@ -703,7 +735,20 @@ class GestureControlService : Service(), WearableBandController.Callback {
             )
         }
         GestureRepository.update { next }
-        if (!gestureActive) updateIdleNotification(false)
+        if (!gestureActive) {
+            updateIdleNotification(false)
+        } else {
+            if (now - lastA11yWarnAt > 10_000L && GestureAccessibilityService.isEnabled(this) && !GestureAccessibilityService.isConnected()) {
+                lastA11yWarnAt = now
+                log("无障碍服务已开启但系统尚未连接：请到系统设置关闭再重新开启无障碍服务")
+                GestureRepository.update { it.copy(message = "无障碍服务已开启但未连接，请到系统设置关闭再重新开启") }
+            }
+            // Refresh the ongoing island notification periodically so it does not time out.
+            val content = lastContent
+            if (content != null && SystemClock.elapsedRealtime() - lastNotifPostAt >= NOTIF_REFRESH_MS) {
+                publish(content, live = true, force = true)
+            }
+        }
     }
 
     // ---------------- user actions ----------------
@@ -821,8 +866,11 @@ class GestureControlService : Service(), WearableBandController.Callback {
         smoothProbs = smooth
 
         val now = SystemClock.elapsedRealtime()
+        // Triggering uses the raw frame probabilities: EMA smoothing (kept for the UI
+        // display below) delays onset and caps single-frame peaks, which made short
+        // gestures never reach the threshold on real devices.
         val decision = trigger.onPrediction(
-            probs = smooth, classes = cfg.classes, nowMs = now,
+            probs = raw, classes = cfg.classes, nowMs = now,
             defaultClass = cfg.defaultClass, threshold = AppPrefs.getTriggerThreshold(this),
         )
 
@@ -834,23 +882,19 @@ class GestureControlService : Service(), WearableBandController.Callback {
             if (action != PhoneAction.NONE) {
                 val ok = PhoneActions.execute(applicationContext, action)
                 lastActionText = "$gesture → ${action.label}"
+                lastActionShort = action.label
                 actionHoldUntil = now + 1300L
                 pulse = true
+                val failure = if (ok) "" else actionFailureMessage(action)
                 GestureRepository.update {
-                    it.copy(
-                        lastAction = lastActionText,
-                        message = when {
-                            ok -> ""
-                            action.requiresAccessibility -> "需要开启无障碍服务才能执行 ${action.label}"
-                            else -> "无法执行：${action.label}"
-                        },
-                    )
+                    it.copy(lastAction = lastActionText, message = failure)
                 }
-                if (!ok) {
-                    val toast = if (action.requiresAccessibility) "请先在设置中开启无障碍服务" else "当前设备无法执行：${action.label}"
-                    Toast.makeText(applicationContext, toast, Toast.LENGTH_SHORT).show()
-                }
-                updateNotificationNow("$gesture · ${action.label}", "${(decision.confidence * 100).roundToInt()}% · ${engine?.backend ?: ""}")
+                log(if (ok) "手势触发 $gesture → ${action.label}" else "手势触发 $gesture → ${action.label} 失败：$failure")
+                Toast.makeText(
+                    applicationContext,
+                    if (ok) "$gesture → ${action.label}" else "$gesture：$failure",
+                    Toast.LENGTH_SHORT,
+                ).show()
             }
         }
 
@@ -865,68 +909,106 @@ class GestureControlService : Service(), WearableBandController.Callback {
         updateVisuals(label = decision.topClass, confidence = decision.confidence, pulse = pulse)
     }
 
+    private fun actionFailureMessage(action: PhoneAction): String = when {
+        action.requiresAccessibility && !GestureAccessibilityService.isEnabled(this) ->
+            "需要开启无障碍服务才能执行 ${action.label}"
+        action.requiresAccessibility && !GestureAccessibilityService.isConnected() ->
+            "无障碍服务已开启但未连接，请到系统设置关闭再重新开启"
+        action.requiresAccessibility ->
+            "系统未执行 ${action.label}，请重试"
+        action.requiresApi > 0 && Build.VERSION.SDK_INT < action.requiresApi ->
+            "当前系统版本不支持 ${action.label}"
+        else -> "当前设备无法执行：${action.label}"
+    }
+
+    private fun colorHexOf(color: Int): String = String.format(Locale.US, "#%06X", 0xFFFFFF and color)
+
     private fun updateVisuals(label: String?, confidence: Float, pulse: Boolean = false, force: Boolean = false) {
         if (!active || !gestureActive) return
         val cfg = modelConfig
         val now = SystemClock.elapsedRealtime()
         val backend = engine?.backend ?: "—"
-        val holdAction = if (now < actionHoldUntil) lastActionText else null
+        val holdAction = now < actionHoldUntil
         val isDefault = label == null || label == cfg?.defaultClass
-        val overlayLabel = if (isDefault) null else label
-        if (AppPrefs.getOverlayEnabled(this)) {
-            val ov = overlay
-            if (ov != null) {
-                if (!ov.isShowing() && ov.canShow()) ov.show()
-                if (ov.isShowing() && (force || pulse || now - lastOverlayUpdate >= 90L)) {
-                    lastOverlayUpdate = now
-                    ov.update(overlayLabel, confidence, holdAction, cfg, backend, pulse)
-                }
-                GestureRepository.update { if (it.overlayActive != ov.isShowing()) it.copy(overlayActive = ov.isShowing()) else it }
-            }
-        } else {
-            overlay?.hide()
-            GestureRepository.update { if (it.overlayActive) it.copy(overlayActive = false) else it }
+        val title = if (isDefault) "手势待机" else label
+        val pct = "${(confidence * 100).roundToInt()}%"
+        val backendShort = when {
+            backend.contains("NPU") -> "NPU"
+            backend == "CPU" -> "CPU"
+            else -> backend
         }
-
-        val title = if (isDefault) "手势待机" else (label ?: "手势待机")
-        val subtitle = when {
-            holdAction != null -> holdAction
+        val detail = when {
+            holdAction -> "→ $lastActionShort"
             !bandReady -> "等待手环连接"
             !modelReady -> "模型加载中"
             isDefault -> "监听中 · $backend"
-            else -> "${(confidence * 100).roundToInt()}% · $backend"
+            else -> "$pct · $backend"
+        }
+        val tail = when {
+            holdAction -> "→ $lastActionShort"
+            isDefault -> backendShort
+            else -> pct
         }
         if (force || pulse || now - lastNotifUpdate >= 450L) {
             lastNotifUpdate = now
-            updateNotificationNow(title, subtitle)
+            val colorHex = if (!isDefault && cfg != null) {
+                colorHexOf(cfg.colorFor(label))
+            } else {
+                HyperOsIsland.Content.DEFAULT_COLOR
+            }
+            publish(
+                HyperOsIsland.Content(
+                    title = title,
+                    detail = detail,
+                    tail = tail,
+                    colorHex = colorHex,
+                    expand = pulse,
+                ),
+                live = true,
+                force = force || pulse,
+            )
         }
     }
 
     private fun updateIdleNotification(force: Boolean) {
         if (!active || gestureActive) return
-        val now = SystemClock.elapsedRealtime()
-        if (!force && now - lastNotifUpdate < 500L) return
-        lastNotifUpdate = now
         val st = GestureRepository.state.value
         val title = if (bandReady) "传感器在线" else "等待手环"
-        val subtitle = when {
+        val detail = when {
             !bandReady -> st.bandStatus
             st.forwardEnabled -> "转发中 · ${st.forwardState}"
             st.recording -> "录制中"
             else -> "监听中"
         }
-        updateNotificationNow(title, subtitle)
+        publish(
+            HyperOsIsland.Content(title = title, detail = detail, tail = detail),
+            live = false,
+            force = force,
+        )
     }
 
-    private fun updateNotificationNow(title: String, subtitle: String) {
+    /**
+     * Single entry point for the ongoing notification. [live] = true attaches the native
+     * HyperOS focus notification / Super Island params (and Android 16+ Live Updates
+     * request); the transition live -> plain cancels and re-posts so the island goes away.
+     * Repeated identical content is only re-posted every [NOTIF_REFRESH_MS] to keep the
+     * native island from timing out while gesture control is armed.
+     */
+    private fun publish(content: HyperOsIsland.Content, live: Boolean, force: Boolean = false) {
         if (!active) return
-        if (title == lastNotifTitle && subtitle == lastNotifSubtitle) return
-        lastNotifTitle = title
-        lastNotifSubtitle = subtitle
+        val now = SystemClock.elapsedRealtime()
+        val same = content == lastContent && live == lastContentLive
+        if (!force && same && now - lastNotifPostAt < NOTIF_REFRESH_MS) return
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val wasLive = lastContentLive
+        lastContent = content
+        lastContentLive = live
+        lastNotifPostAt = now
         try {
-            nm.notify(NotificationHelper.NOTIFICATION_ID, NotificationHelper.build(this, title, subtitle))
-        } catch (_: Exception) {}
+            if (wasLive && !live) nm.cancel(NotificationHelper.NOTIFICATION_ID)
+            nm.notify(NotificationHelper.NOTIFICATION_ID, NotificationHelper.build(this, content, live))
+        } catch (_: Exception) {
+        }
     }
 
     private fun log(msg: String) {
@@ -951,14 +1033,16 @@ class GestureControlService : Service(), WearableBandController.Callback {
             runCatching { controller.sendQuiet(Protocol.command("stop")) }
             runCatching { controller.disconnect() }
         }
-        runCatching { overlay?.hide() }
-        overlay = null
         inferenceBusy.set(false)
         encoder?.reset()
         encoder = null
         trigger.reset()
         smoothProbs = null
         modelConfig = null
+        runCatching {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+            if (lastContentLive) nm?.cancel(NotificationHelper.NOTIFICATION_ID)
+        }
         runCatching { inferenceExecutor.shutdownNow() }
         runCatching { ioExecutor.shutdownNow() }
         val eng = engine
@@ -969,9 +1053,11 @@ class GestureControlService : Service(), WearableBandController.Callback {
         }
         wakeLock = null
         lastActionText = ""
+        lastActionShort = ""
         actionHoldUntil = 0
-        lastNotifTitle = ""
-        lastNotifSubtitle = ""
+        lastContent = null
+        lastContentLive = false
+        lastNotifPostAt = 0L
         GestureRepository.update {
             it.copy(
                 serviceRunning = false, gestureActive = false,
@@ -979,7 +1065,7 @@ class GestureControlService : Service(), WearableBandController.Callback {
                 watchRunning = false,
                 modelReady = false, backend = "—", probabilities = emptyList(),
                 topLabel = "待机", topConfidence = 0f, lastAction = "",
-                overlayActive = false, message = "",
+                message = "",
                 recording = false, forwardEnabled = false, forwardState = "OFF",
                 linkStale = false,
             )

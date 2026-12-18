@@ -2,14 +2,21 @@ package com.sensorforward.gesture.model
 
 /**
  * Turns per-frame probabilities into one-shot phone operations:
- *  - require top-1 confidence >= threshold,
- *  - require the same top-1 class for `stableFrames` consecutive frames,
- *  - fire once per activation (re-armed when the default/静止 class is stable),
+ *  - require top-1 confidence >= threshold for non-default classes,
+ *  - require the same class to reach `stableFrames` qualifying frames inside
+ *    `stableWindowMs` (tolerates a single low-confidence frame in between),
+ *  - fire once per activation (re-armed when the default/静止 class is top-1 for
+ *    `stableFrames` consecutive frames),
  *  - per-gesture cooldown.
+ *
+ * Input should be the raw (un-smoothed) frame probabilities: EMA smoothing used for
+ * the on-screen visualization halves single-frame peaks and made short gestures
+ * (e.g. 响指) or medium-confidence gestures never reach the trigger threshold.
  */
 class GestureTriggerEngine(
     private val stableFrames: Int = 3,
     private val cooldownMs: Long = 900L,
+    private val stableWindowMs: Long = 280L,
 ) {
     data class Decision(
         val firedClass: String?,
@@ -18,14 +25,14 @@ class GestureTriggerEngine(
         val stableClass: String?,
     )
 
-    private var candidate: String? = null
-    private var candidateCount = 0
+    private val hits = ArrayDeque<Pair<Long, String>>()
+    private var defaultStreak = 0
     private var activeGesture: String? = null
     private val lastFired = HashMap<String, Long>()
 
     fun reset() {
-        candidate = null
-        candidateCount = 0
+        hits.clear()
+        defaultStreak = 0
         activeGesture = null
         lastFired.clear()
     }
@@ -48,24 +55,33 @@ class GestureTriggerEngine(
         val topClass = classes[best]
         val confidence = probs[best]
 
-        // Low confidence on a non-default class is treated as unstable noise.
-        if (confidence < threshold && topClass != defaultClass) {
-            candidate = null
-            candidateCount = 0
-            return Decision(null, topClass, confidence, null)
-        }
-
-        if (candidate == topClass) candidateCount++ else {
-            candidate = topClass
-            candidateCount = 1
-        }
-        if (candidateCount < stableFrames) {
-            return Decision(null, topClass, confidence, null)
+        while (hits.isNotEmpty() && nowMs - hits.first().first > stableWindowMs) {
+            hits.removeFirst()
         }
 
         if (topClass == defaultClass) {
-            activeGesture = null
-            return Decision(null, topClass, confidence, topClass)
+            // Returning to the resting class re-arms the next gesture. Low-confidence
+            // resting frames are fine; the point is that the gesture is over.
+            hits.clear()
+            defaultStreak++
+            val stableDefault = if (defaultStreak >= stableFrames) {
+                activeGesture = null
+                defaultClass
+            } else null
+            return Decision(null, topClass, confidence, stableDefault)
+        }
+        defaultStreak = 0
+
+        // Non-default class without enough confidence never counts as a trigger frame.
+        if (confidence < threshold) {
+            return Decision(null, topClass, confidence, null)
+        }
+
+        hits.addLast(nowMs to topClass)
+        var hitCount = 0
+        for (h in hits) if (h.second == topClass) hitCount++
+        if (hitCount < stableFrames) {
+            return Decision(null, topClass, confidence, null)
         }
 
         if (activeGesture == topClass) {
@@ -77,6 +93,7 @@ class GestureTriggerEngine(
         }
         activeGesture = topClass
         lastFired[topClass] = nowMs
+        hits.clear()
         return Decision(topClass, topClass, confidence, topClass)
     }
 }

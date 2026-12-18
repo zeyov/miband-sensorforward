@@ -35,12 +35,10 @@ import androidx.compose.material.icons.rounded.Notifications
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -64,12 +62,12 @@ fun SettingsScreen(
 ) {
     val context = LocalContext.current
     val resumeTick = rememberResumeTick()
-    var overlayEnabled by remember { mutableStateOf(AppPrefs.getOverlayEnabled(context)) }
     var threshold by remember { mutableFloatStateOf(AppPrefs.getTriggerThreshold(context)) }
-    val overlayGranted = remember(resumeTick) { Permissions.overlayGranted(context) }
     val notificationsGranted = remember(resumeTick) { Permissions.notificationsGranted(context) }
-    val accessibilityGranted = remember(resumeTick) { Permissions.accessibilityGranted(context) }
+    val accessibilityGranted = remember(resumeTick) { Permissions.accessibilityReady(context) }
     val batteryIgnored = remember(resumeTick) { Permissions.batteryIgnored(context) }
+    val islandGranted = remember(resumeTick) { Permissions.islandReady(context) }
+    val islandStatus = remember(resumeTick) { Permissions.islandStatusText(context) }
     val notificationPermission = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { }
@@ -97,9 +95,15 @@ fun SettingsScreen(
             )
             PermissionRow(
                 icon = Icons.Rounded.Layers,
-                title = "悬浮窗",
-                granted = overlayGranted,
-                onAction = { Permissions.openOverlaySettings(context) },
+                title = "小米超级岛 / 焦点通知",
+                granted = islandGranted,
+                onAction = { Permissions.openIslandSettings(context) },
+            )
+            Text(
+                islandStatus,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
             )
             PermissionRow(
                 icon = Icons.Rounded.Accessibility,
@@ -141,20 +145,6 @@ fun SettingsScreen(
                     )
                 }
             }
-            Spacer(Modifier.height(12.dp))
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Rounded.Layers, contentDescription = null, modifier = Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
-                Spacer(Modifier.width(12.dp))
-                Text("悬浮窗", fontWeight = FontWeight.SemiBold, fontSize = 15.sp, modifier = Modifier.weight(1f))
-                Switch(
-                    checked = overlayEnabled,
-                    onCheckedChange = { enabled ->
-                        overlayEnabled = enabled
-                        AppPrefs.setOverlayEnabled(context, enabled)
-                        if (enabled && !overlayGranted) Permissions.openOverlaySettings(context)
-                    },
-                )
-            }
         }
 
         GlassCard(padding = PaddingValues(horizontal = 18.dp, vertical = 14.dp)) {
@@ -168,7 +158,7 @@ fun SettingsScreen(
                     threshold = it
                     AppPrefs.setTriggerThreshold(context, it)
                 },
-                valueRange = 0.35f..0.95f,
+                valueRange = 0.3f..0.9f,
                 steps = 11,
             )
         }
@@ -184,7 +174,7 @@ fun SettingsScreen(
         }
 
         Text(
-            "v2.0.0",
+            "v2.1.0",
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
             modifier = Modifier.fillMaxWidth().padding(top = 4.dp),

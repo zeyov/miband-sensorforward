@@ -73,8 +73,8 @@ fun ControlScreen(
     val missing = remember(resumeTick) {
         buildList {
             if (!Permissions.notificationsGranted(context)) add("notify")
-            if (!Permissions.overlayGranted(context)) add("overlay")
-            if (!Permissions.accessibilityGranted(context)) add("accessibility")
+            if (Permissions.islandApplicable(context) && !Permissions.islandReady(context)) add("island")
+            if (!Permissions.accessibilityReady(context)) add("accessibility")
             if (!Permissions.batteryIgnored(context)) add("battery")
         }
     }
@@ -136,10 +136,18 @@ fun ControlScreen(
             }
             if (state.message.isNotBlank()) {
                 Spacer(Modifier.height(10.dp))
-                val isError = state.message.contains("失败") || state.message.contains("错误") || state.message.contains("异常") || state.message.contains("无法")
+                val isError = state.message.contains("失败") || state.message.contains("错误") || state.message.contains("异常") || state.message.contains("无法") || state.message.contains("未连接") || state.message.contains("需要")
                 Text(
                     state.message,
                     color = if (isError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+            if (state.lastAction.isNotBlank()) {
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    "上次动作：${state.lastAction}",
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                     style = MaterialTheme.typography.bodySmall,
                 )
             }
@@ -165,10 +173,10 @@ fun ControlScreen(
                                 else Permissions.openAppSettings(context)
                             },
                         )
-                        "overlay" -> CircleIconButton(
+                        "island" -> CircleIconButton(
                             icon = Icons.Rounded.Layers,
-                            contentDescription = "开启悬浮窗权限",
-                            onClick = { Permissions.openOverlaySettings(context) },
+                            contentDescription = "开启超级岛 / 焦点通知",
+                            onClick = { Permissions.openIslandSettings(context) },
                         )
                         "accessibility" -> CircleIconButton(
                             icon = Icons.Rounded.Accessibility,

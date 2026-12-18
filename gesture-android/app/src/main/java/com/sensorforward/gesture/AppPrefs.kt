@@ -48,11 +48,10 @@ object AppPrefs {
     fun getThemeMode(context: Context): Int = prefs(context).getInt("theme_mode", THEME_SYSTEM)
     fun setThemeMode(context: Context, mode: Int) { prefs(context).edit().putInt("theme_mode", mode.coerceIn(0, 2)).apply() }
 
-    fun getOverlayEnabled(context: Context): Boolean = prefs(context).getBoolean("overlay_enabled", true)
-    fun setOverlayEnabled(context: Context, enabled: Boolean) { prefs(context).edit().putBoolean("overlay_enabled", enabled).apply() }
+    fun getTriggerThreshold(context: Context): Float = prefs(context).getFloat("trigger_threshold", DEFAULT_THRESHOLD).coerceIn(0.3f, 0.9f)
+    fun setTriggerThreshold(context: Context, value: Float) { prefs(context).edit().putFloat("trigger_threshold", value.coerceIn(0.3f, 0.9f)).apply() }
 
-    fun getTriggerThreshold(context: Context): Float = prefs(context).getFloat("trigger_threshold", 0.65f).coerceIn(0.35f, 0.95f)
-    fun setTriggerThreshold(context: Context, value: Float) { prefs(context).edit().putFloat("trigger_threshold", value.coerceIn(0.35f, 0.95f)).apply() }
+    const val DEFAULT_THRESHOLD = 0.55f
 
     fun getModelSource(context: Context): String = prefs(context).getString("model_source", SOURCE_BUNDLED) ?: SOURCE_BUNDLED
     fun setModelSource(context: Context, source: String) { prefs(context).edit().putString("model_source", source).apply() }

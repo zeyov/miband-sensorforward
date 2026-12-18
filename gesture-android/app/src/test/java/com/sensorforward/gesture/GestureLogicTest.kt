@@ -100,4 +100,42 @@ class GestureLogicTest {
         }
         assertFalse(GestureTriggerEngine(stableFrames = 2).onPrediction(FloatArray(0), classes, 0, "静止", 0.6f).firedClass != null)
     }
+
+    @Test
+    fun triggerIgnoresSingleFrameSpike() {
+        val trig = GestureTriggerEngine(stableFrames = 3, cooldownMs = 500)
+        fun probs(idx: Int, p: Float) = FloatArray(7) { if (it == idx) p else (1f - p) / 6f }
+        // One confident frame followed by resting frames must not fire.
+        assertNull(trig.onPrediction(probs(1, 0.95f), classes, 1000, "静止", 0.55f).firedClass)
+        for (t in listOf(1040L, 1080L, 1120L, 1160L)) {
+            assertNull(trig.onPrediction(probs(0, 0.95f), classes, t, "静止", 0.55f).firedClass)
+        }
+        // Another isolated spike is still ignored.
+        assertNull(trig.onPrediction(probs(1, 0.95f), classes, 1500, "静止", 0.55f).firedClass)
+        assertNull(trig.onPrediction(probs(0, 0.95f), classes, 1540, "静止", 0.55f).firedClass)
+    }
+
+    @Test
+    fun triggerToleratesOneLowConfidenceFrameInsideWindow() {
+        val trig = GestureTriggerEngine(stableFrames = 3, cooldownMs = 900)
+        fun probs(idx: Int, p: Float) = FloatArray(7) { if (it == idx) p else (1f - p) / 6f }
+        // 25 Hz frames: qualifying, low-confidence dip (top-1 still the gesture), qualifying, qualifying.
+        assertNull(trig.onPrediction(probs(5, 0.8f), classes, 0, "静止", 0.55f).firedClass)
+        assertNull(trig.onPrediction(probs(5, 0.4f), classes, 40, "静止", 0.55f).firedClass)
+        assertNull(trig.onPrediction(probs(5, 0.7f), classes, 80, "静止", 0.55f).firedClass)
+        assertEquals("左转手腕", trig.onPrediction(probs(5, 0.72f), classes, 120, "静止", 0.55f).firedClass)
+    }
+
+    @Test
+    fun triggerFiresDifferentGestureWithoutReturningToDefault() {
+        val trig = GestureTriggerEngine(stableFrames = 3, cooldownMs = 900)
+        fun probs(idx: Int) = FloatArray(7) { if (it == idx) 0.9f else 0.01f }
+        assertNull(trig.onPrediction(probs(1), classes, 0, "静止", 0.55f).firedClass)
+        assertNull(trig.onPrediction(probs(1), classes, 40, "静止", 0.55f).firedClass)
+        assertEquals("顺时针", trig.onPrediction(probs(1), classes, 80, "静止", 0.55f).firedClass)
+        // Immediately followed by another gesture class (no resting frames in between).
+        assertNull(trig.onPrediction(probs(2), classes, 120, "静止", 0.55f).firedClass)
+        assertNull(trig.onPrediction(probs(2), classes, 160, "静止", 0.55f).firedClass)
+        assertEquals("逆时针", trig.onPrediction(probs(2), classes, 200, "静止", 0.55f).firedClass)
+    }
 }

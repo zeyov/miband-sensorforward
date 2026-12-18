@@ -77,7 +77,6 @@ data class GestureUiState(
     val topConfidence: Float = 0f,
     val inferenceMs: Float = 0f,
     val lastAction: String = "",
-    val overlayActive: Boolean = false,
     val message: String = "",
 )
 
