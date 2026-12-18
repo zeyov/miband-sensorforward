@@ -3,17 +3,26 @@
 Classes are discovered from the annotations at data-loading time (or supplied
 by the caller), so adding new action labels requires no code changes here.
 
+Annotation semantics for model training / recognition:
+- Unannotated samples and the legacy background label ``其他`` are both mapped
+  to the default state ``静止``. Raw annotation files are never modified.
+- No ``其他`` class is produced; only real action labels plus ``静止``.
+
 Pipeline:
 
 1. Read raw host/phone CSV rows: device_time_ms, seq, x_g, y_g, z_g, ...
-2. Build a per-raw-sample label-name array from annotations.csv; gaps are
-   ``其他``.
+2. Build a per-raw-sample label-name array from annotations.csv; gaps and
+   ``其他`` become ``静止``.
 3. Resample the three axes to a uniform 25 Hz grid (40 ms), add |a| and a
    missing/gap flag, and align label names by nearest raw sample.
 4. Encode label names into indices for the discovered class order and slice
    causal windows: window ends at frame ``e`` and covers
    ``frames[e - W + 1 : e + 1]`` only (no future samples).
-   Window label = dominant class if its share is >= 60%, else ambiguous (-1).
+   The window target is the dominant class over the trailing
+   ``label_window_frames`` (<= input window) if its share is >= 60%, else
+   ambiguous (-1). Separating input context from label horizon lets short
+   actions (e.g. snap) be learned while long context still helps distinguish
+   periodic actions.
 """
 from __future__ import annotations
 
@@ -25,9 +34,10 @@ from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-OTHER_LABEL = "其他"
+OTHER_LABEL = "其他"      # legacy/background annotation label (mapped to DEFAULT_LABEL)
+DEFAULT_LABEL = "静止"    # default state for unannotated samples and 其他
 # Default order used only when no labels.json/config order is supplied.
-DEFAULT_PREFERRED_ORDER: Tuple[str, ...] = ("静止", OTHER_LABEL)
+DEFAULT_PREFERRED_ORDER: Tuple[str, ...] = (DEFAULT_LABEL,)
 # Light dopamine palette assigned to classes by their index in the class list.
 CLASS_COLOR_PALETTE: Tuple[str, ...] = (
     "#F472B6", "#FBBF24", "#34D399", "#A78BFA", "#60A5FA", "#FB923C",
@@ -130,7 +140,7 @@ def read_raw_csv(path: Path) -> Tuple[np.ndarray, np.ndarray]:
 def read_raw_label_names(raw_time_ms: np.ndarray, annotations_path: Optional[Path]) -> np.ndarray:
     """Build a per-raw-sample label-name array; unannotated samples are 其他."""
     raw = np.asarray(raw_time_ms, dtype=np.int64)
-    labels = np.full(raw.size, OTHER_LABEL, dtype=object)
+    labels = np.full(raw.size, DEFAULT_LABEL, dtype=object)
     if annotations_path is None:
         return labels
     path = Path(annotations_path)
@@ -144,6 +154,8 @@ def read_raw_label_names(raw_time_ms: np.ndarray, annotations_path: Optional[Pat
             label = (row.get("label") or "").strip()
             if not label:
                 continue
+            if label == OTHER_LABEL:
+                label = DEFAULT_LABEL
             lo: Optional[int] = None
             length: Optional[int] = None
             try:
@@ -294,16 +306,17 @@ def discover_classes(
 ) -> Tuple[str, ...]:
     """Collect label names from sessions; keep preferred order first.
 
-    其他 is always included (appended last if not listed) so unannotated
-    background windows always have a class. Any label seen in the data but
-    absent from preferred_order is appended in sorted order.
+    The default state 静止 is always included. The legacy background label 其他
+    is never emitted as a class. Any label seen in the data but absent from
+    preferred_order is appended in sorted order.
     """
-    present = {OTHER_LABEL}
+    present = {DEFAULT_LABEL}
     for session in sessions:
         for name in np.unique(session.frame_label_names):
             text = str(name).strip()
-            if text:
-                present.add(text)
+            if not text or text == OTHER_LABEL:
+                continue
+            present.add(text)
     ordered: List[str] = []
     for name in preferred_order or ():
         text = str(name).strip()
@@ -311,9 +324,6 @@ def discover_classes(
             ordered.append(text)
     for name in sorted(present - set(ordered)):
         ordered.append(name)
-    if OTHER_LABEL in ordered:
-        ordered.remove(OTHER_LABEL)
-        ordered.append(OTHER_LABEL)
     return tuple(ordered)
 
 
@@ -377,12 +387,14 @@ def slice_windows(
     stride_frames: int = STRIDE_FRAMES,
     overlap_threshold: float = LABEL_OVERLAP_THRESHOLD,
     num_classes: Optional[int] = None,
+    label_window_frames: Optional[int] = None,
 ) -> WindowSet:
     """Slice causal windows ending at each sampled frame.
 
-    A window ending at frame e is ``features[:, e-W+1 : e+1]``.
-    Its label is the majority class if that class covers at least
-    ``overlap_threshold`` of the window, otherwise -1 (ambiguous).
+    A window ending at frame e is ``features[:, e-W+1 : e+1]``.  Its target is
+    the majority class over the trailing ``label_window_frames`` (defaults to
+    the full input window) if that class covers at least ``overlap_threshold``
+    of the label horizon, otherwise -1 (ambiguous).
     """
     feats = np.asarray(features, dtype=np.float32)
     labs = np.asarray(labels, dtype=np.int64)
@@ -390,6 +402,10 @@ def slice_windows(
         raise ValueError("features 需为 [C, T]，labels 需为 [T]")
     if window_frames < 1 or stride_frames < 1:
         raise ValueError("window_frames 和 stride_frames 必须为正")
+    if label_window_frames is None:
+        label_window_frames = window_frames
+    if label_window_frames < 1 or label_window_frames > window_frames:
+        raise ValueError("label_window_frames 必须满足 1 <= label_window_frames <= window_frames")
     if num_classes is None:
         num_classes = int(labs.max()) + 1 if labs.size else 1
     num_classes = max(1, int(num_classes))
@@ -411,9 +427,10 @@ def slice_windows(
         start = int(e) - window_frames + 1
         stop = int(e) + 1
         windows[j] = feats[:, start:stop]
-        counts = np.bincount(labs[start:stop], minlength=num_classes)
+        lab_start = int(e) - label_window_frames + 1
+        counts = np.bincount(labs[lab_start:stop], minlength=num_classes)
         top = int(np.argmax(counts))
-        share = float(counts[top]) / float(window_frames)
+        share = float(counts[top]) / float(label_window_frames)
         purities[j] = share
         if share >= float(overlap_threshold) - 1e-9:
             targets[j] = top
@@ -430,6 +447,7 @@ def window_class_counts(targets: np.ndarray, num_classes: Optional[int] = None) 
 
 __all__ = [
     "OTHER_LABEL",
+    "DEFAULT_LABEL",
     "DEFAULT_PREFERRED_ORDER",
     "CLASS_COLOR_PALETTE",
     "SAMPLE_RATE_HZ",

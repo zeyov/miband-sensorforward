@@ -86,6 +86,9 @@ class ActionEnsemble:
         self.classes: Tuple[str, ...] = tuple(str(c) for c in self.config["classes"])
         self.colors: Dict[str, str] = dict(self.config.get("colors", {}))
         self.window_frames = int(self.config["window_frames"])
+        self.label_window_frames = int(
+            self.config.get("label_window_frames", self.window_frames)
+        )
         self.dt_s = float(self.config["dt_s"])
         self.sample_rate_hz = float(self.config["sample_rate_hz"])
         self.gap_threshold_s = float(self.config["gap_threshold_s"])
@@ -195,6 +198,7 @@ def replay_session(session_path: Path, ensemble: ActionEnsemble) -> Dict[str, ob
         window_frames=ensemble.window_frames, stride_frames=1,
         overlap_threshold=ensemble.label_overlap_threshold,
         num_classes=len(ensemble.classes),
+        label_window_frames=ensemble.label_window_frames,
     )
     if len(ws) == 0:
         raise ValueError("会话太短，无法切出完整窗口")

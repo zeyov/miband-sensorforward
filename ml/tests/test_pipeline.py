@@ -11,6 +11,7 @@ import torch
 from ml.data import (
     DT_S,
     GAP_THRESHOLD_S,
+    DEFAULT_LABEL,
     LABEL_OVERLAP_THRESHOLD,
     OTHER_LABEL,
     STRIDE_FRAMES,
@@ -58,9 +59,27 @@ class DataPipelineTests(unittest.TestCase):
             self.assertEqual(xyz.shape, (3, 30))
             labels = read_raw_label_names(t, root / "annotations.csv")
             self.assertEqual(labels.size, 30)
-            self.assertEqual(str(labels[19]), OTHER_LABEL)
+            self.assertEqual(str(labels[19]), DEFAULT_LABEL)
             self.assertTrue(np.all(labels[20:30] == "顺时针"))
-            self.assertTrue(np.all(labels[:20] == OTHER_LABEL))
+            self.assertTrue(np.all(labels[:20] == DEFAULT_LABEL))
+
+    def test_explicit_other_label_maps_to_default_static(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            rows = [f"{1000 + i * 20},{i},0,0,9.8,{2000 + i}" for i in range(20)]
+            (root / "raw.csv").write_text("\n".join(rows) + "\n", encoding="utf-8")
+            ann = (
+                "start_ms,end_ms,start_index,length,label,note\n"
+                "1000,1200,0,5,其他,\n"
+                "1200,1400,5,5,顺时针,\n"
+            )
+            (root / "annotations.csv").write_text(ann, encoding="utf-8-sig")
+            t, _ = read_raw_csv(root / "raw.csv")
+            labels = read_raw_label_names(t, root / "annotations.csv")
+            self.assertTrue(np.all(labels[:5] == DEFAULT_LABEL))
+            self.assertTrue(np.all(labels[5:10] == "顺时针"))
+            self.assertTrue(np.all(labels[10:] == DEFAULT_LABEL))
+            self.assertNotIn(OTHER_LABEL, set(str(x) for x in labels))
 
     def test_resample_grid_gap_flag_and_magnitude(self) -> None:
         # Samples every 20 ms, with a 300 ms hole around 0.5-0.8 s.
@@ -72,7 +91,7 @@ class DataPipelineTests(unittest.TestCase):
         t_arr = np.asarray(t_ms, dtype=np.int64)
         n = t_arr.size
         xyz = np.stack([t_arr / 1000.0, np.zeros(n), np.full(n, 9.8)], axis=0)
-        labels = np.full(n, OTHER_LABEL, dtype=object)
+        labels = np.full(n, DEFAULT_LABEL, dtype=object)
         labels[12:18] = "顺时针"
         grid_t, features, frame_labels = resample_signal(t_arr, xyz, labels)
         self.assertAlmostEqual(float(grid_t[1] - grid_t[0]), DT_S, places=9)
@@ -87,7 +106,7 @@ class DataPipelineTests(unittest.TestCase):
         self.assertTrue(gap_times.size > 0)
         self.assertTrue(np.any((gap_times > 0.55) & (gap_times < 0.75)))
         self.assertTrue(np.all(features[4][(grid_t < 0.4) | (grid_t > 0.9)] < 0.5))
-        self.assertTrue(set(np.unique(frame_labels)).issubset({OTHER_LABEL, "顺时针"}))
+        self.assertTrue(set(np.unique(frame_labels)).issubset({DEFAULT_LABEL, "顺时针"}))
 
     def test_slice_windows_causal_overlap_threshold(self) -> None:
         t = 30
@@ -123,12 +142,30 @@ class DataPipelineTests(unittest.TestCase):
         self.assertAlmostEqual(float(ws.purities[0]), 0.6)
         self.assertEqual(int(ws.targets[0]), 1)
 
+    def test_label_window_can_be_shorter_than_input_window(self) -> None:
+        features = np.zeros((5, 30), dtype=np.float32)
+        labels = np.zeros(30, dtype=np.int64)
+        labels[15:25] = 2
+        ws = slice_windows(
+            features, labels, window_frames=20, stride_frames=5, num_classes=3,
+            label_window_frames=10,
+        )
+        # end=19: label horizon 10..19 has 5/10 = 50% -> ambiguous
+        # end=24: label horizon 15..24 has 10/10 = 100% -> class 2
+        # end=29: label horizon 20..29 has 5/10 = 50% -> ambiguous
+        self.assertEqual(ws.targets.tolist(), [-1, 2, -1])
+        self.assertAlmostEqual(float(ws.purities[0]), 0.5)
+        self.assertAlmostEqual(float(ws.purities[1]), 1.0)
+        self.assertEqual(tuple(ws.windows[1].shape), (5, 20))
+        with self.assertRaises(ValueError):
+            slice_windows(features, labels, window_frames=20, label_window_frames=21)
+
     def test_normalization_stats_and_gap_channel_untouched(self) -> None:
         a = np.ones((5, 10), dtype=np.float32)
         a[0] = np.arange(10, dtype=np.float32)
         a[4] = np.array([0, 1] * 5, dtype=np.float32)
         b = np.full((5, 10), 2.0, dtype=np.float32)
-        mean, std = compute_norm_stats([_session("a", ["其他"] * 10), _session("b", ["其他"] * 10)])
+        mean, std = compute_norm_stats([_session("a", [DEFAULT_LABEL] * 10), _session("b", [DEFAULT_LABEL] * 10)])
         self.assertEqual(mean.shape, (4,))
         self.assertEqual(std.shape, (4,))
         self.assertTrue(np.all(std > 0))
@@ -140,15 +177,17 @@ class DataPipelineTests(unittest.TestCase):
 
     def test_dynamic_classes_discovery_and_encoding(self) -> None:
         sessions = [
-            _session("one", ["静止", "顺时针", OTHER_LABEL, "响指", "响指"]),
-            _session("two", ["上下晃动", OTHER_LABEL, "顺时针", "静止"]),
+            _session("one", ["静止", "顺时针", "静止", "响指", "响指"]),
+            _session("two", ["上下晃动", "静止", "顺时针", "静止"]),
         ]
-        # Preferred order is filtered to present labels; 其他 always last and
-        # new labels seen in data but absent from the preferred list are added.
+        # Preferred order is filtered to present labels; new labels seen in
+        # data but absent from the preferred list are appended sorted. 其他 is
+        # never emitted as a class.
         classes = discover_classes(sessions, preferred_order=["静止", "其他", "顺时针"])
-        self.assertEqual(classes, ("静止", "顺时针", "上下晃动", "响指", OTHER_LABEL))
+        self.assertEqual(classes, ("静止", "顺时针", "上下晃动", "响指"))
+        self.assertNotIn(OTHER_LABEL, classes)
         encoded = encode_labels(sessions[0].frame_label_names, classes)
-        self.assertEqual(encoded.tolist(), [0, 1, 4, 3, 3])
+        self.assertEqual(encoded.tolist(), [0, 1, 0, 3, 3])
         colors = colors_for_classes(classes)
         self.assertEqual(set(colors), set(classes))
         self.assertEqual(len(set(colors.values())), len(classes))

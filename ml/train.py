@@ -65,20 +65,24 @@ FORMAT_VERSION = "sensor-forward-action-v2"
 # Candidate presets evaluated on the session-level validation split.
 CANDIDATE_PRESETS: "OrderedDict[str, Dict[str, object]]" = OrderedDict([
     ("inv_ce", {
-        "class_weight": "inverse", "train_stride": 5, "epochs": 160, "batch_size": 64,
-        "lr": 1e-3, "weight_decay": 1e-3, "dropout": 0.2, "label_smoothing": 0.05, "seed": 42,
-    }),
-    ("sqrt_ce", {
-        "class_weight": "sqrt", "train_stride": 5, "epochs": 160, "batch_size": 64,
-        "lr": 1e-3, "weight_decay": 1e-3, "dropout": 0.2, "label_smoothing": 0.05, "seed": 43,
-    }),
-    ("inv_ce_b128", {
-        "class_weight": "inverse", "train_stride": 5, "epochs": 160, "batch_size": 128,
-        "lr": 1.5e-3, "weight_decay": 2e-3, "dropout": 0.25, "label_smoothing": 0.05, "seed": 44,
+        "class_weight": "inverse", "label_window": 20, "train_stride": 5, "epochs": 160,
+        "batch_size": 64, "lr": 1e-3, "weight_decay": 1e-3, "dropout": 0.2,
+        "label_smoothing": 0.05, "seed": 42,
     }),
     ("sqrt_ce_s2", {
-        "class_weight": "sqrt", "train_stride": 2, "epochs": 140, "batch_size": 128,
-        "lr": 1.5e-3, "weight_decay": 2e-3, "dropout": 0.25, "label_smoothing": 0.05, "seed": 45,
+        "class_weight": "sqrt", "label_window": 20, "train_stride": 2, "epochs": 140,
+        "batch_size": 128, "lr": 1.5e-3, "weight_decay": 2e-3, "dropout": 0.25,
+        "label_smoothing": 0.05, "seed": 45,
+    }),
+    ("sqrt_ce_l10", {
+        "class_weight": "sqrt", "label_window": 10, "train_stride": 2, "epochs": 140,
+        "batch_size": 128, "lr": 1.5e-3, "weight_decay": 2e-3, "dropout": 0.25,
+        "label_smoothing": 0.05, "seed": 46,
+    }),
+    ("sqrt_ce_l12", {
+        "class_weight": "sqrt", "label_window": 12, "train_stride": 2, "epochs": 140,
+        "batch_size": 128, "lr": 1.5e-3, "weight_decay": 2e-3, "dropout": 0.25,
+        "label_smoothing": 0.05, "seed": 47,
     }),
 ])
 
@@ -262,14 +266,17 @@ def slice_raw_windows(
     sessions_by_name: Dict[str, ResampledSession],
     encoded: Dict[str, np.ndarray],
     num_classes: int,
+    window_frames: int = WINDOW_FRAMES,
+    label_window_frames: int = WINDOW_FRAMES,
     stride_frames: int = STRIDE_FRAMES,
 ) -> Dict[str, WindowSet]:
-    """Slice raw features into stride-s windows for the selected sessions."""
+    """Slice raw input windows with the given label horizon and stride."""
     return {
         name: slice_windows(
             sessions_by_name[name].raw_features, encoded[name],
-            window_frames=WINDOW_FRAMES, stride_frames=stride_frames,
+            window_frames=window_frames, stride_frames=stride_frames,
             overlap_threshold=LABEL_OVERLAP_THRESHOLD, num_classes=num_classes,
+            label_window_frames=label_window_frames,
         )
         for name in names
     }
@@ -493,9 +500,9 @@ def build_report_md(config: Dict[str, object], metrics: Dict[str, object]) -> st
                  + (f"（{device.get('xpu_name')}）" if device.get("xpu_name") else ""))
     lines.append(f"- PyTorch：`{metrics.get('torch_version')}`，Python：`{metrics.get('python_version')}`")
     lines.append(f"- 类别（{len(classes)}）：{' / '.join(classes)}")
-    lines.append(f"- 输入：25 Hz，因果窗 {WINDOW_FRAMES} 帧（{WINDOW_FRAMES * DT_S:.2f} s），"
-                 f"训练步长 {STRIDE_FRAMES} 帧（{STRIDE_FRAMES * DT_S:.1f} s，重叠 {WINDOW_OVERLAP:.0%}），"
-                 f"窗口标签纯度阈值 {LABEL_OVERLAP_THRESHOLD:.0%}")
+    lw = int(config.get("label_window_frames", WINDOW_FRAMES))
+    lines.append(f"- 输入：25 Hz，因果上下文窗 {WINDOW_FRAMES} 帧（{WINDOW_FRAMES * DT_S:.2f} s），"
+                 f"标签窗 {lw} 帧（{lw * DT_S:.2f} s），纯度阈值 {LABEL_OVERLAP_THRESHOLD:.0%}")
     model_info = config.get("model", {})
     lines.append(f"- 模型：{model_info.get('name', 'ActionTCN')}，参数量 {model_info.get('parameters')}，"
                  f"输出类别数 {len(classes)}")
@@ -512,14 +519,14 @@ def build_report_md(config: Dict[str, object], metrics: Dict[str, object]) -> st
     for c in metrics.get("candidate_results", []):
         m = c["validation_metrics"]
         cand_rows.append([
-            c["preset"], c["meta"].get("class_weight", ""), c["meta"].get("train_stride", ""),
-            c["meta"].get("epochs", ""), c["meta"].get("batch_size", ""),
-            c["meta"].get("train_windows", ""), f"{m['accuracy']:.3f}",
-            f"{m['macro_f1']:.3f}", f"{c['train_seconds']:.1f}s",
+            c["preset"], c["meta"].get("class_weight", ""), c["meta"].get("label_window", ""),
+            c["meta"].get("train_stride", ""), c["meta"].get("epochs", ""),
+            c["meta"].get("batch_size", ""), c["meta"].get("train_windows", ""),
+            f"{m['accuracy']:.3f}", f"{m['macro_f1']:.3f}", f"{c['train_seconds']:.1f}s",
             "★" if c["preset"] == metrics.get("best_preset") else "",
         ])
     lines.append(_md_table(
-        ["候选", "class_weight", "stride", "epochs", "batch", "训练窗口", "验证准确率",
+        ["候选", "class_weight", "标签窗", "stride", "epochs", "batch", "训练窗口", "验证准确率",
          "验证 macro-F1", "耗时", "选中"],
         cand_rows,
     ))
@@ -616,17 +623,23 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
               + ", ".join(f"{n}:{int(c)}" for n, c in zip(class_list, cnt)))
 
     encoded = prepare_encoded_sessions(sessions, class_list)
-    windows_cache: Dict[int, Dict[str, WindowSet]] = {}
+    windows_cache: Dict[Tuple[int, int, int], Dict[str, WindowSet]] = {}
+    VAL_STRIDE = 2
 
-    def raw_windows_for(stride: int) -> Dict[str, WindowSet]:
-        stride = int(stride)
-        if stride not in windows_cache:
-            windows_cache[stride] = slice_raw_windows(
-                names, sessions_by_name, encoded, num_classes, stride_frames=stride,
+    def raw_windows_for(
+        label_window: int, stride: int, window_frames: int = WINDOW_FRAMES
+    ) -> Dict[str, WindowSet]:
+        key = (int(window_frames), int(label_window), int(stride))
+        if key not in windows_cache:
+            windows_cache[key] = slice_raw_windows(
+                names, sessions_by_name, encoded, num_classes,
+                window_frames=int(window_frames), label_window_frames=int(label_window),
+                stride_frames=int(stride),
             )
-        return windows_cache[stride]
+        return windows_cache[key]
 
-    raw_windows_eval = raw_windows_for(STRIDE_FRAMES)
+    raw_windows_default = raw_windows_for(WINDOW_FRAMES, STRIDE_FRAMES)
+    raw_windows_eval = raw_windows_for(WINDOW_FRAMES, VAL_STRIDE)
 
     # Validation split (explicit or automatic).
     if args.val_sessions:
@@ -635,7 +648,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             raise SystemExit(f"--val-sessions 中包含未知会话: {unknown}")
         val_names = [n for n in names if n in set(args.val_sessions)]
     else:
-        val_names = pick_validation_sessions(names, class_list, raw_windows_eval)
+        val_names = pick_validation_sessions(names, class_list, raw_windows_default)
     if not val_names or len(val_names) >= len(names):
         raise SystemExit("验证会话划分无效：至少保留 1 个训练会话和 1 个验证会话")
     train_names = [n for n in names if n not in set(val_names)]
@@ -645,10 +658,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     train_sessions = [sessions_by_name[n] for n in train_names]
     val_sessions = [sessions_by_name[n] for n in val_names]
     mean_val, std_val = compute_norm_stats(train_sessions)
-    val_x_np, val_y_np = gather_windows(val_names, raw_windows_eval, mean_val, std_val)
-    val_counts = np.bincount(val_y_np, minlength=num_classes)
-    print("[split] val   windows per class (stride %d): " % STRIDE_FRAMES
-          + ", ".join(f"{n}:{int(c)}" for n, c in zip(class_list, val_counts)))
 
     device, device_info = resolve_device(args.device)
     print(f"[device] requested={args.device} used={device.type}"
@@ -658,23 +667,36 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     candidate_results: List[Dict[str, object]] = []
     best_preset_name: Optional[str] = None
     best_key: Optional[Tuple[float, float]] = None
-    val_x_t = torch.from_numpy(val_x_np).to(device)
 
     for preset_name in preset_names:
         preset = dict(CANDIDATE_PRESETS[preset_name])
+        label_window = int(preset.get("label_window", WINDOW_FRAMES))
         stride = int(preset.get("train_stride", STRIDE_FRAMES))
-        raw_windows_train = raw_windows_for(stride)
-        train_x_np, train_y_np = gather_windows(train_names, raw_windows_train, mean_val, std_val)
+
+        raw_train = raw_windows_for(label_window, stride)
+        train_x_np, train_y_np = gather_windows(train_names, raw_train, mean_val, std_val)
         train_counts = np.bincount(train_y_np, minlength=num_classes)
+
+        raw_val = raw_windows_for(label_window, VAL_STRIDE)
+        val_x_np, val_y_np = gather_windows(val_names, raw_val, mean_val, std_val)
+        val_counts = np.bincount(val_y_np, minlength=num_classes)
+
         print(f"\n[candidate] {preset_name}: {preset}")
-        print(f"[{preset_name}] train windows per class (stride {stride}): "
-              + ", ".join(f"{n}:{int(c)}" for n, c in zip(class_list, train_counts)))
+        print(f"[{preset_name}] label_window={label_window} stride={stride}; "
+              "train windows: "
+              + ", ".join(f"{n}:{int(c)}" for n, c in zip(class_list, train_counts))
+              + " | val windows: "
+              + ", ".join(f"{n}:{int(c)}" for n, c in zip(class_list, val_counts)))
+
         set_seed(int(preset["seed"]))
         model, meta, seconds = train_single_model(
             train_x_np, train_y_np, num_classes, preset, device, class_list,
             log_prefix=f"[{preset_name}]",
         )
+        meta["label_window"] = label_window
         meta["train_stride"] = stride
+
+        val_x_t = torch.from_numpy(val_x_np).to(device)
         probs = predict_probs_tensor(model, val_x_t)
         val_pred = np.argmax(probs, axis=1).astype(np.int64) if probs.size else np.zeros(0, dtype=np.int64)
         val_metrics = compute_metrics(val_y_np, val_pred, class_list)
@@ -700,15 +722,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     # Retrain the selected preset on ALL sessions.
     best_preset = dict(CANDIDATE_PRESETS[best_preset_name])
     best_stride = int(best_preset.get("train_stride", STRIDE_FRAMES))
+    best_label_window = int(best_preset.get("label_window", WINDOW_FRAMES))
     mean_all, std_all = compute_norm_stats(sessions)
-    raw_windows_final = raw_windows_for(best_stride)
+    raw_windows_final = raw_windows_for(best_label_window, best_stride)
     all_x_np, all_y_np = gather_windows(names, raw_windows_final, mean_all, std_all)
-    print(f"[final] training on all {len(names)} sessions; stride={best_stride}; windows={len(all_y_np)}")
+    print(f"[final] training on all {len(names)} sessions; label_window={best_label_window}; "
+          f"stride={best_stride}; windows={len(all_y_np)}")
     final_model, final_meta, final_seconds = train_single_model(
         all_x_np, all_y_np, num_classes, best_preset, device, class_list,
         log_prefix="[final]",
     )
     final_meta["train_stride"] = best_stride
+    final_meta["label_window"] = best_label_window
 
     # Export single raw-input TorchScript model.
     model_path = args.out_dir / "model.pt"
@@ -764,6 +789,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "dt_s": float(DT_S),
         "window_frames": int(WINDOW_FRAMES),
         "window_seconds": float(WINDOW_FRAMES * DT_S),
+        "label_window_frames": int(best_label_window),
+        "label_window_seconds": float(best_label_window * DT_S),
         "stride_frames": int(best_stride),
         "stride_seconds": float(best_stride * DT_S),
         "window_overlap": float(1.0 - best_stride / WINDOW_FRAMES),
@@ -786,6 +813,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "method": "session-holdout-candidate-selection + full-data-final",
             "selected_preset": best_preset_name,
             "train_stride": int(best_stride),
+            "label_window": int(best_label_window),
             "epochs": int(best_preset["epochs"]),
             "batch_size": int(best_preset["batch_size"]),
             "lr": float(best_preset["lr"]),

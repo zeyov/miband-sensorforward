@@ -26,7 +26,7 @@ from typing import Deque, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 import torch
 
-DEFAULT_ACTION_CLASSES: Tuple[str, ...] = ("静止", "其他")
+DEFAULT_ACTION_CLASSES: Tuple[str, ...] = ("静止",)
 # Light dopamine palette for classes that have no explicit color in config.
 ACTION_COLOR_PALETTE: Tuple[str, ...] = (
     "#F472B6", "#FBBF24", "#34D399", "#A78BFA", "#60A5FA", "#FB923C",
@@ -34,7 +34,6 @@ ACTION_COLOR_PALETTE: Tuple[str, ...] = (
 )
 DEFAULT_ACTION_COLORS: Dict[str, str] = {
     "静止": ACTION_COLOR_PALETTE[0],
-    "其他": ACTION_COLOR_PALETTE[1],
 }
 MODEL_FORMAT_PREFIX = "sensor-forward-action"
 
@@ -144,6 +143,7 @@ class ActionModel:
         self.sample_rate_hz = float(config["sample_rate_hz"])
         self.dt_s = float(config["dt_s"])
         self.window_frames = int(config["window_frames"])
+        self.label_window_frames = int(config.get("label_window_frames", self.window_frames))
         self.gap_threshold_s = float(config["gap_threshold_s"])
         self.label_overlap_threshold = float(config["label_overlap_threshold"])
 
