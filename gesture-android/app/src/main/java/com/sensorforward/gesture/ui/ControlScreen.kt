@@ -175,7 +175,7 @@ fun ControlScreen(
                         )
                         "island" -> CircleIconButton(
                             icon = Icons.Rounded.Layers,
-                            contentDescription = "开启超级岛 / 焦点通知",
+                            contentDescription = "开启焦点通知",
                             onClick = { Permissions.openIslandSettings(context) },
                         )
                         "accessibility" -> CircleIconButton(

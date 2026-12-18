@@ -606,7 +606,7 @@ class GestureControlService : Service(), WearableBandController.Callback {
         val forwarding = forwardingActive
         val chunk = if (forwarding) StringBuilder() else null
         val enc = if (gestureActive && modelReady) encoder else null
-        var emitted = 0
+        val windows = if (enc != null) ArrayList<FloatArray>(4) else null
         var lx = 0.0
         var ly = 0.0
         var lz = 0.0
@@ -618,8 +618,8 @@ class GestureControlService : Service(), WearableBandController.Callback {
             processor.addSample(x, y, z, t)
             sampleTimes.addLast(t)
             GestureRepository.wave.push(x.toFloat(), y.toFloat(), z.toFloat())
-            if (enc != null) {
-                emitted += enc.pushSample(t, x.toFloat(), y.toFloat(), z.toFloat())
+            if (enc != null && windows != null) {
+                enc.pushSample(t, x.toFloat(), y.toFloat(), z.toFloat(), windows)
             }
             if (recording || forwarding) {
                 val mag = sqrt(x * x + y * y + z * z)
@@ -662,17 +662,22 @@ class GestureControlService : Service(), WearableBandController.Callback {
             )
         }
 
-        if (enc != null && emitted > 0) {
-            val window = enc.window() ?: return
+        // The watch RPK batches samples (flush every 8 samples / 200 ms), so a packet
+        // carries ~4 newly emitted 25Hz grid frames. Classify every frame window in the
+        // packet (true 25Hz inference) instead of only the last one; classifying once per
+        // packet yields ~6 predictions/s and breaks frame-count based triggering.
+        if (enc != null && windows != null && windows.isNotEmpty()) {
             if (!inferenceBusy.compareAndSet(false, true)) return
             try {
                 inferenceExecutor.execute {
                     try {
-                        val classification = engine?.classify(window)
-                        mainHandler.post {
-                            inferenceBusy.set(false)
-                            if (active && gestureActive && classification != null) onProbabilities(classification)
+                        for (window in windows) {
+                            val classification = engine?.classify(window) ?: break
+                            mainHandler.post {
+                                if (active && gestureActive) onProbabilities(classification)
+                            }
                         }
+                        mainHandler.post { inferenceBusy.set(false) }
                     } catch (t: Throwable) {
                         inferenceBusy.set(false)
                         mainHandler.post {

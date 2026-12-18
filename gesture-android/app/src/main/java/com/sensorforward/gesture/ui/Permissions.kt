@@ -53,8 +53,6 @@ object Permissions {
 
     fun islandApplicable(context: Context): Boolean = HyperOsIsland.capability(context).islandApplicable
 
-    fun islandStatusText(context: Context): String = HyperOsIsland.statusText(HyperOsIsland.capability(context))
-
     /**
      * Opens the closest system page for focus notification / Super Island / Live Updates:
      * Android 16+ promotion settings -> app notification settings -> app details.

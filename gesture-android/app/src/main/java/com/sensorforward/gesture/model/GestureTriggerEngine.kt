@@ -12,11 +12,16 @@ package com.sensorforward.gesture.model
  * Input should be the raw (un-smoothed) frame probabilities: EMA smoothing used for
  * the on-screen visualization halves single-frame peaks and made short gestures
  * (e.g. 响指) or medium-confidence gestures never reach the trigger threshold.
+ *
+ * [stableWindowMs] is deliberately wider than 3 frames at 25 Hz (120 ms): inference is
+ * fed in batches by the watch link (packets arrive every ~160-200 ms), so three
+ * qualifying predictions can be up to ~400 ms apart when a packet is split across
+ * executor scheduling. A single-frame spike still never reaches [stableFrames].
  */
 class GestureTriggerEngine(
     private val stableFrames: Int = 3,
     private val cooldownMs: Long = 900L,
-    private val stableWindowMs: Long = 280L,
+    private val stableWindowMs: Long = 420L,
 ) {
     data class Decision(
         val firedClass: String?,

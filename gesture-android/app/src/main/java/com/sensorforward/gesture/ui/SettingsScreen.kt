@@ -66,8 +66,7 @@ fun SettingsScreen(
     val notificationsGranted = remember(resumeTick) { Permissions.notificationsGranted(context) }
     val accessibilityGranted = remember(resumeTick) { Permissions.accessibilityReady(context) }
     val batteryIgnored = remember(resumeTick) { Permissions.batteryIgnored(context) }
-    val islandGranted = remember(resumeTick) { Permissions.islandReady(context) }
-    val islandStatus = remember(resumeTick) { Permissions.islandStatusText(context) }
+    val focusGranted = remember(resumeTick) { Permissions.islandReady(context) }
     val notificationPermission = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { }
@@ -95,15 +94,9 @@ fun SettingsScreen(
             )
             PermissionRow(
                 icon = Icons.Rounded.Layers,
-                title = "小米超级岛 / 焦点通知",
-                granted = islandGranted,
+                title = "焦点通知",
+                granted = focusGranted,
                 onAction = { Permissions.openIslandSettings(context) },
-            )
-            Text(
-                islandStatus,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
             )
             PermissionRow(
                 icon = Icons.Rounded.Accessibility,
@@ -174,7 +167,7 @@ fun SettingsScreen(
         }
 
         Text(
-            "v2.1.0",
+            "v2.0.0",
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
             modifier = Modifier.fillMaxWidth().padding(top = 4.dp),

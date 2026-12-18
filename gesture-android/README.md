@@ -14,7 +14,7 @@
 | --- | --- |
 | applicationId / 包名 | `com.sensorforward.bridge`（与 RPK 配对要求一致） |
 | namespace | `com.sensorforward.gesture` |
-| versionName / versionCode | `2.1.0` / `21`（旧版转发 App 为 `1.1.0` / `6`） |
+| versionName / versionCode | `2.0.0` / `20`（旧版转发 App 为 `1.1.0` / `6`） |
 | 签名证书 | 复用 `keystore/sensor-forward.p12`（CN=Sensor Forward，SHA-256 `B6:3A:35:22:…:33:2D`，与 `rpk/sign/*/certificate.pem` 及 `android/keystore` 一致，alias/password 均为 `sensor-forward` / `sensorforward`） |
 
 - 与旧版转发 App 及手环 RPK 同签名，直接覆盖升级即可；旧版的转发配置（`sensor_forward_prefs` 中的主机、端口、UDP/TCP）会保留，手环端 RPK 无需更新，本工程也不改动 `rpk/`。
@@ -32,10 +32,10 @@
 - **运行日志**：右上角日志图标打开，可查看与清空。
 
 ### 手势控制
-- **实时识别**：内置 `assets/model/gesture_model.tflite`（输入 `[1,5,20]`，输出 7 类 logits）及 `gesture_model_config.json`；25Hz 在线线性重采样、20 帧（0.8s）输入窗口、12 帧（0.48s）标签窗口；界面分布环形图使用 EMA（α=0.5）平滑显示。
+- **实时识别**：内置 `assets/model/gesture_model.tflite`（输入 `[1,5,20]`，输出 7 类 logits）及 `gesture_model_config.json`；25Hz 在线线性重采样、20 帧（0.8s）输入窗口、12 帧（0.48s）标签窗口；**每个 25Hz 网格帧都单独推理一次（25 次/秒）**——手环 RPK 每 8 个样本（约 160–200ms）打包发送一次，一包约含 4 个 25Hz 帧，`StreamingWindowEncoder.pushSample` 会为每帧输出一个因果窗口；界面分布环形图使用 EMA（α=0.5）平滑显示。
 - **手势类别**：静止 / 顺时针 / 逆时针 / 响指 / 上下晃动 / 左转手腕 / 右转手腕；仅类别标签使用彩色，其余界面黑白。
 - **高通 NPU 加速**：LiteRT 2.5.0 `CompiledModel` + `litert-npu-runtime-qualcomm` + QAIRT **2.53.0.261127** 运行库，优先 `Accelerator.NPU` + `QualcommOptions(htpPerformanceMode = HIGH_PERFORMANCE)`；通过 `disableAutoFallbackToCpu()` + `isNonCpuFullyAccelerated()` 校验，NPU 不可用或不支持时自动回退 CPU，并把具体原因写入运行日志。
-- **触发判定**：直接使用**原始帧概率**（不走展示用 EMA 平滑），阈值默认 **55%**（设置里 30%–90% 可调）；`280ms` 窗口内累计 `3` 帧同类且置信度达标即触发（允许中间夹 1 帧低置信度抖动，单帧孤峰不误触）；「静止」连续 3 帧后复位；同手势 0.9s 冷却。
+- **触发判定**：直接使用**原始帧概率**（不走展示用 EMA 平滑），阈值默认 **55%**（设置里 30%–90% 可调）；`420ms` 窗口内累计 `3` 帧同类且置信度达标即触发（允许中间夹低置信度帧与 5–6Hz 的粗粒度回调，单帧孤峰不误触）；「静止」连续 3 帧后复位；同手势 0.9s 冷却。
 - **触发反馈**：每次触发都会弹 Toast（`手势 → 动作`）、在控制页显示「上次动作」并写入运行日志；执行失败会给出具体原因（未开无障碍 / 无障碍已开但系统未连接 / 系统版本不支持 / 设备无法执行）。
 - **手势映射**：无操作、播放/暂停、下一首、上一首、音量 ±、静音切换、返回、主页、最近任务、通知栏、锁屏（Android 9+）、向上/向下滑动、点击屏幕中心、手电筒开关、截屏（Android 14+）。
 - **保活**：`specialUse` 前台服务、Partial WakeLock、`START_STICKY`、开机恢复已启用的手势。转发/录制在服务存活期间后台继续进行。
@@ -53,7 +53,7 @@
 - **HyperOS 2**：只有 `param_v2` 焦点通知字段（无 `param_island`），显示为焦点通知卡片/状态栏焦点信息。
 - **Android 16+ 原生 Live Updates**：同一前台通知额外附带 `EXTRA_REQUEST_PROMOTED_ONGOING` 与 `shortCriticalText`（手势名），在系统允许时以原生状态栏胶囊/Live Update 形式展示；清单中已声明 `POST_PROMOTED_NOTIFICATIONS`。
 - **降级**：非澎湃 OS、系统不支持超级岛、未开启焦点通知权限、或 Android 16 未允许实时更新时，只发标准 Android 通知（仍带停止按钮，点击打开 App），不自绘任何假岛。
-- **系统授权**：小米对焦点通知/超级岛有平台白名单与用户开关。应用侧会在 `hasFocusPermission` 为真时才附带岛参数；设置页「小米超级岛 / 焦点通知」一项会显示当前状态（已就绪 / 焦点通知未授权 / 通知权限未开启 / 未开启超级岛 / 使用标准通知），点击会打开系统对应页面（Android 16+ 优先 `ACTION_APP_NOTIFICATION_PROMOTION_SETTINGS`，否则应用通知设置 / 应用详情），在其中允许「焦点通知 / 实时活动 / 超级岛」。未获平台白名单时系统会忽略焦点参数并正常显示标准通知。
+- **系统授权**：小米对焦点通知/超级岛有平台白名单与用户开关。应用侧会在 `hasFocusPermission` 为真时才附带岛参数；设置页只保留「焦点通知」一项（已就绪显示对勾，未就绪可点击打开系统对应页面：Android 16+ 优先 `ACTION_APP_NOTIFICATION_PROMOTION_SETTINGS`，否则应用通知设置 / 应用详情），在其中允许「焦点通知 / 实时活动」。未获平台白名单时系统会忽略焦点参数并正常显示标准通知。
 - **自定义模型**：「模型」页通过系统文件选择器导入 `.tflite`，先做 CPU 校验再写入应用私有目录并热重载（手势识别中不可更换）；可一键恢复内置模型。
 
 ### 界面
@@ -82,7 +82,7 @@
 
 ```powershell
 cd gesture-android
-.\gradlew.bat :app:testDebugUnitTest      # 23 个单元测试
+.\gradlew.bat :app:testDebugUnitTest      # 25 个单元测试
 .\gradlew.bat :app:assembleRelease        # 输出 app/build/outputs/apk/release/app-release.apk
 adb install -r app\build\outputs\apk\release\app-release.apk
 ```
@@ -156,6 +156,6 @@ gesture-android/
 
 ## 测试与验证
 
-- 单元测试 23 项：手势配置解析、25Hz 重采样/窗口/gap、触发状态机（稳定帧、单次触发、静止复位、冷却、阈值、单帧孤峰不触发、窗口内单帧抖动容忍、不同手势连续触发），HyperOS 岛参数（protocol 1/2/3、param_island 结构、颜色兜底），以及从旧版迁移的协议解析、信号处理、CSV 录制、TCP/UDP 转发、自动量程、无效转发配置拒绝。
+- 单元测试 25 项：手势配置解析、25Hz 重采样/窗口/gap、每帧窗口输出（模拟 RPK 打包发送）、触发状态机（稳定帧、单次触发、静止复位、冷却、阈值、单帧孤峰不触发、窗口内单帧抖动容忍、不同手势连续触发、6Hz 粗粒度回调仍可触发、粗粒度包间隔触发），HyperOS 岛参数（protocol 1/2/3、param_island 结构、颜色兜底），以及从旧版迁移的协议解析、信号处理、CSV 录制、TCP/UDP 转发、自动量程、无效转发配置拒绝。
 - `:app:assembleRelease` 通过 `lintVitalRelease`，`apksigner verify --print-certs` 确认与 RPK 同证书（SHA-256 `B6:3A:…:33:2D`），APK 内包含 LiteRT 2.5.0 + QAIRT 2.53.0 的 arm64-v8a 库，不含自定义通知布局/悬浮窗权限。
 - 未在真实 Xiaomi 17 + 手环设备上实测 NPU 编译、HyperOS 超级岛渲染与无障碍动作；真机验证时请保持 RPK 在前台，并查看：控制页/模型页后端是否显示 `NPU`、运行日志是否出现 `模型已加载：高通 NPU 加速`；`adb logcat -s GestureEngine`；超级岛是否在状态栏由系统原生显示（需系统允许本应用焦点通知）；手势触发时的 Toast/「上次动作」/日志。

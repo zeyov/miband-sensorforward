@@ -102,6 +102,35 @@ class GestureLogicTest {
     }
 
     @Test
+    fun triggerFiresAtCoarseWatchPacketCadence() {
+        val trig = GestureTriggerEngine(stableFrames = 3, cooldownMs = 900)
+        fun probs(idx: Int) = FloatArray(7) { if (it == idx) 0.8f else 0.03f }
+        // RPK batches samples (FLUSH_AT=8 / FLUSH_MS=200): worst case ~200 ms between
+        // predictions if only one inference per packet were run. Three qualifying hits
+        // 160 ms apart (320 ms span) must still fire inside the 420 ms tolerance window.
+        assertNull(trig.onPrediction(probs(4), classes, 0, "静止", 0.55f).firedClass)
+        assertNull(trig.onPrediction(probs(4), classes, 160, "静止", 0.55f).firedClass)
+        assertEquals("上下晃动", trig.onPrediction(probs(4), classes, 320, "静止", 0.55f).firedClass)
+    }
+
+    @Test
+    fun encoderEmitsWindowForEveryFrameOnceFull() {
+        val enc = StreamingWindowEncoder(25.0, 5, 0.15)
+        val windows = ArrayList<FloatArray>()
+        var emitted = 0
+        // 80 samples at 50 Hz = 1.58 s -> 40 grid frames at 25 Hz, window of 5 frames.
+        for (i in 0 until 80) {
+            emitted += enc.pushSample(i * 20L, i * 0.02f, 0f, 0f, windows)
+        }
+        assertEquals(40, emitted)
+        assertEquals(emitted - 4, windows.size)
+        assertEquals(5 * 5, windows.last().size)
+        // Consecutive windows are shifted by one 25 Hz frame (x channel, frame stride 3).
+        assertEquals(windows[0][1], windows[1][0], 1e-5f)
+        assertEquals(windows[1][1], windows[2][0], 1e-5f)
+    }
+
+    @Test
     fun triggerIgnoresSingleFrameSpike() {
         val trig = GestureTriggerEngine(stableFrames = 3, cooldownMs = 500)
         fun probs(idx: Int, p: Float) = FloatArray(7) { if (it == idx) p else (1f - p) / 6f }

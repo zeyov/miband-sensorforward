@@ -47,8 +47,20 @@ class StreamingWindowEncoder(
         return out
     }
 
-    /** Feed one raw sample; returns number of new grid frames emitted. */
-    fun pushSample(deviceTimeMs: Long, x: Float, y: Float, z: Float): Int {
+    /**
+     * Feed one raw sample; returns number of new grid frames emitted.
+     * When [windows] is supplied, every newly completed 25Hz causal window is appended
+     * to it (one per emitted grid frame once the window is full). Packet batching on the
+     * watch delivers several samples at once (~6 Hz), so the caller can still run one
+     * inference per 25Hz frame instead of one per packet.
+     */
+    fun pushSample(
+        deviceTimeMs: Long,
+        x: Float,
+        y: Float,
+        z: Float,
+        windows: MutableList<FloatArray>? = null,
+    ): Int {
         if (t0Ms == null) t0Ms = deviceTimeMs
         val tRel = (deviceTimeMs - t0Ms!!) / 1000.0
         if (rawT.isNotEmpty()) {
@@ -87,6 +99,9 @@ class StreamingWindowEncoder(
             nextIdx++
             frameCount++
             emitted++
+            if (windows != null && frames.size == windowFrames) {
+                window()?.let { windows.add(it) }
+            }
         }
 
         if (rawT.size > 400) {

@@ -131,22 +131,6 @@ object HyperOsIsland {
         )
     }
 
-    /** Human readable readiness text for the settings screen. */
-    fun statusText(cap: Capability): String = when {
-        !cap.notificationsEnabled -> "通知权限未开启"
-        cap.focusIslandReady -> "小米超级岛已就绪（焦点通知已授权）"
-        cap.supportsIsland && !cap.focusPermission && cap.liveUpdateReady ->
-            "系统实时更新已开启；焦点通知未授权"
-        cap.supportsIsland && !cap.focusPermission ->
-            "焦点通知未授权，请在系统通知设置中允许"
-        cap.protocolVersion >= 3 && !cap.islandSupported ->
-            if (cap.liveUpdateReady) "系统实时更新已开启" else "系统未开启超级岛"
-        cap.protocolVersion == 2 && cap.focusPermission -> "焦点通知已就绪（OS2）"
-        cap.protocolVersion == 2 -> "焦点通知未授权"
-        cap.liveUpdateReady -> "系统实时更新已开启"
-        else -> "非澎湃 OS 设备，使用标准通知"
-    }
-
     /**
      * Builds the JSON stored in `Notification.extras["miui.focus.param"]`.
      * Pure function (no Android framework calls) so it is unit-testable.
