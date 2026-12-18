@@ -21,6 +21,7 @@ Annotation interaction (direct manipulation):
 from __future__ import annotations
 
 import queue
+import shutil
 import threading
 import time
 import tkinter as tk
@@ -152,6 +153,7 @@ class HostApp(ctk.CTk):
         self._fw_events: "queue.Queue[tuple]" = queue.Queue()
         self._fw_busy_port: Optional[int] = None
         self._fw_checked_ports = set()
+        self._icon_cache: dict = {}
 
         ui_scale = self._get_ui_scale()
         self.fig_dpi = max(100, int(round(100 * ui_scale)))
@@ -242,6 +244,81 @@ class HostApp(ctk.CTk):
         self.minsize(min(1180, logical_w), min(720, logical_h))
 
     # ================= UI construction =================
+
+    def _icon(self, name: str, color: str = DARK_TEXT, size: int = 18) -> ctk.CTkImage:
+        from .icons import make_icon
+        key = (name, color, size)
+        img = self._icon_cache.get(key)
+        if img is None:
+            pil = make_icon(name, color, 64)
+            img = ctk.CTkImage(light_image=pil, dark_image=pil, size=(size, size))
+            self._icon_cache[key] = img
+        return img
+
+    def _attach_tooltip(self, widget, text: str) -> None:
+        if not text:
+            return
+        state = {"win": None}
+
+        def hide(_e=None):
+            win = state.get("win")
+            if win is not None:
+                try:
+                    win.destroy()
+                except Exception:
+                    pass
+                state["win"] = None
+
+        def show(_e=None):
+            if state["win"] is not None:
+                return
+            try:
+                x = widget.winfo_rootx() + widget.winfo_width() // 2
+                y = widget.winfo_rooty() + widget.winfo_height() + 6
+            except Exception:
+                return
+            try:
+                tw = tk.Toplevel(self)
+                tw.wm_overrideredirect(True)
+                tw.configure(bg="#14213A")
+                tk.Label(tw, text=text, bg="#14213A", fg="#FFFFFF", font=(FONT_UI, 9),
+                         padx=7, pady=3, bd=0).pack()
+                tw.update_idletasks()
+                x = max(4, x - tw.winfo_reqwidth() // 2)
+                tw.wm_geometry(f"+{int(x)}+{int(y)}")
+                state["win"] = tw
+            except Exception:
+                hide()
+
+        widget.bind("<Enter>", show, add="+")
+        widget.bind("<Leave>", hide, add="+")
+        widget.bind("<ButtonPress>", hide, add="+")
+        widget.bind("<Destroy>", hide, add="+")
+
+    def _icon_button(self, parent, icon_name: str, command, tooltip: str = "",
+                     kind: str = "secondary", width: int = 34, height: int = 30,
+                     icon_size: int = 18) -> ctk.CTkButton:
+        styles = {
+            "secondary": (C_SECONDARY, C_SECONDARY_HOVER, C_SECONDARY_TEXT),
+            "primary": ("#047857", "#065F46", "#FFFFFF"),
+            "danger": ("#FEE2E2", "#FECACA", "#B91C1C"),
+            "violet": ("#6D28D9", "#5B21B6", "#FFFFFF"),
+            "blue": (C_BLUE, C_BLUE_HOVER, "#FFFFFF"),
+        }
+        fg, hover, fg_text = styles.get(kind, styles["secondary"])
+        btn = ctk.CTkButton(
+            parent, text="", image=self._icon(icon_name, fg_text, icon_size),
+            width=width, height=height, corner_radius=10,
+            fg_color=fg, hover_color=hover, command=command,
+        )
+        self._attach_tooltip(btn, tooltip)
+        return btn
+
+    def _set_commit_mode(self, mode: str) -> None:
+        if mode == "update":
+            self.btn_commit.configure(text="更新标注", image=self._icon("check", "#FFFFFF", 16), compound="left")
+        else:
+            self.btn_commit.configure(text="添加标注", image=self._icon("plus", "#FFFFFF", 16), compound="left")
 
     def _side_card(self, parent, title: str) -> ctk.CTkFrame:
         card = ctk.CTkFrame(parent, fg_color=C_PANEL_ALT, corner_radius=14, border_width=1, border_color=C_BORDER)
@@ -340,7 +417,8 @@ class HostApp(ctk.CTk):
         self.ent_port.pack(pady=(2, 0))
 
         self.btn_listen = ctk.CTkButton(
-            card, text="开始监听", height=36, corner_radius=12, font=self.f_h2,
+            card, text="监听", image=self._icon("broadcast", "#FFFFFF", 18), compound="left",
+            height=36, corner_radius=12, font=self.f_h2,
             fg_color=C_BLUE, hover_color=C_BLUE_HOVER, text_color="white", command=self._toggle_listen,
         )
         self.btn_listen.pack(fill="x", padx=12, pady=(10, 6))
@@ -365,17 +443,17 @@ class HostApp(ctk.CTk):
             justify="left", anchor="w", wraplength=200,
         )
         self.lbl_fw_status.pack(side="left", fill="x", expand=True)
-        self.btn_fw = ctk.CTkButton(
-            fw_row, text="放行", width=58, height=26, corner_radius=9, font=self.f_tiny,
-            fg_color=C_SECONDARY, hover_color=C_SECONDARY_HOVER, text_color=C_SECONDARY_TEXT,
-            command=self._manual_firewall_fix,
+        self.btn_fw = self._icon_button(
+            fw_row, "shield", self._manual_firewall_fix, "放行防火墙端口",
+            width=32, height=26, icon_size=16,
         )
         self.btn_fw.pack(side="right")
 
         # --- 数据录制 ---
         card = self._side_card(side, "数据录制")
         self.btn_record = ctk.CTkButton(
-            card, text="开始录制", height=38, corner_radius=12, font=self.f_h2,
+            card, text="录制", image=self._icon("record", "#FFFFFF", 18), compound="left",
+            height=38, corner_radius=12, font=self.f_h2,
             fg_color="#047857", hover_color="#065F46", text_color="white", command=self._toggle_record,
         )
         self.btn_record.pack(fill="x", padx=12, pady=(4, 8))
@@ -390,15 +468,15 @@ class HostApp(ctk.CTk):
         evt_row = ctk.CTkFrame(card, fg_color="transparent")
         evt_row.pack(fill="x", padx=12, pady=(8, 0))
         self.btn_event = ctk.CTkButton(
-            evt_row, text=f"标记事件 ({self.settings.event_hotkey})", height=28, corner_radius=9,
-            font=self.f_tiny, fg_color=C_SECONDARY, hover_color=C_SECONDARY_HOVER,
-            text_color=C_SECONDARY_TEXT, command=self._mark_event,
+            evt_row, text=f"事件 ({self.settings.event_hotkey})",
+            image=self._icon("flag", C_SECONDARY_TEXT, 15), compound="left",
+            height=28, corner_radius=9, font=self.f_tiny, fg_color=C_SECONDARY,
+            hover_color=C_SECONDARY_HOVER, text_color=C_SECONDARY_TEXT, command=self._mark_event,
         )
         self.btn_event.pack(side="left", fill="x", expand=True)
-        self.btn_hotkey = ctk.CTkButton(
-            evt_row, text="改键", width=48, height=28, corner_radius=9, font=self.f_tiny,
-            fg_color=C_SECONDARY, hover_color=C_SECONDARY_HOVER, text_color=C_SECONDARY_TEXT,
-            command=self._toggle_capture_hotkey,
+        self.btn_hotkey = self._icon_button(
+            evt_row, "keyboard", self._toggle_capture_hotkey, "设置事件快捷键",
+            width=34, height=28, icon_size=16,
         )
         self.btn_hotkey.pack(side="left", padx=(6, 0))
         self.lbl_rec_info = ctk.CTkLabel(
@@ -417,22 +495,20 @@ class HostApp(ctk.CTk):
         )
         self.session_list.pack(fill="x", padx=12, pady=(4, 6))
         self.session_list.bind("<Double-Button-1>", lambda _e: self._open_selected_session())
+        self.session_list.bind("<Delete>", lambda _e: self._delete_selected_session())
         btn_row = ctk.CTkFrame(card, fg_color="transparent")
         btn_row.pack(fill="x", padx=12)
-        self.btn_refresh = ctk.CTkButton(
-            btn_row, text="刷新", height=30, corner_radius=10, font=self.f_small,
-            fg_color=C_SECONDARY, hover_color=C_SECONDARY_HOVER, text_color=C_SECONDARY_TEXT,
-            command=self._refresh_sessions,
-        )
+        self.btn_refresh = self._icon_button(btn_row, "refresh", self._refresh_sessions, "刷新会话列表")
         self.btn_refresh.pack(side="left", fill="x", expand=True)
-        self.btn_open_sel = ctk.CTkButton(
-            btn_row, text="加载选中", height=30, corner_radius=10, font=self.f_small,
-            fg_color=C_SECONDARY, hover_color=C_SECONDARY_HOVER, text_color=C_SECONDARY_TEXT,
-            command=self._open_selected_session,
+        self.btn_open_sel = self._icon_button(btn_row, "folder", self._open_selected_session, "加载选中会话")
+        self.btn_open_sel.pack(side="left", fill="x", expand=True, padx=(6, 0))
+        self.btn_delete_session = self._icon_button(
+            btn_row, "trash", self._delete_selected_session, "删除选中会话（Del）", kind="danger",
         )
-        self.btn_open_sel.pack(side="left", fill="x", expand=True, padx=(8, 0))
+        self.btn_delete_session.pack(side="left", fill="x", expand=True, padx=(6, 0))
         self.btn_open_csv = ctk.CTkButton(
-            card, text="打开 CSV…", height=32, corner_radius=10, font=self.f_small,
+            card, text="打开 CSV", image=self._icon("file", C_SECONDARY_TEXT, 15), compound="left",
+            height=32, corner_radius=10, font=self.f_small,
             fg_color=C_SECONDARY, hover_color=C_SECONDARY_HOVER, text_color=C_SECONDARY_TEXT,
             command=self._open_csv_dialog,
         )
@@ -496,15 +572,15 @@ class HostApp(ctk.CTk):
             row1, text="未加载数据", font=self.f_small, text_color=C_MUTED, anchor="w",
         )
         self.lbl_session_info.pack(side="left", fill="x", expand=True)
-        self.btn_export = ctk.CTkButton(
-            row1, text="导出标注", width=82, height=30, corner_radius=10, font=self.f_small,
-            fg_color="#6D28D9", hover_color="#5B21B6", text_color="white", command=self._export_annotations,
+        self.btn_export = self._icon_button(
+            row1, "download", self._export_annotations, "导出标注（自动补全其他）",
+            kind="violet", width=34, height=30, icon_size=17,
         )
         self.btn_export.pack(side="right", padx=(6, 0))
-        self._top_btn(row1, "清空", self._clear_annotations, "secondary", 52)
-        self._top_btn(row1, "删除", self._delete_selected_annotation, "danger", 52)
-        self._top_btn(row1, "撤销", self._undo, "secondary", 52)
-        self._top_btn(row1, "全览", self._reset_view, "secondary", 52)
+        self._icon_button(row1, "clear_all", self._clear_annotations, "清空全部标注").pack(side="right", padx=(6, 0))
+        self._icon_button(row1, "trash", self._delete_selected_annotation, "删除选中标注 (Del)", kind="danger").pack(side="right", padx=(6, 0))
+        self._icon_button(row1, "undo", self._undo, "撤销 (Ctrl+Z)").pack(side="right", padx=(6, 0))
+        self._icon_button(row1, "fit", self._reset_view, "全览 (0)").pack(side="right", padx=(6, 0))
         self.ent_note = ctk.CTkEntry(
             row1, width=148, height=30, font=self.f_small, fg_color=C_INPUT,
             border_color=C_INPUT_BORDER, text_color=C_TEXT, placeholder_text="备注",
@@ -518,17 +594,16 @@ class HostApp(ctk.CTk):
         row2.pack(fill="x", pady=(8, 0))
         self.label_bar = ctk.CTkFrame(row2, fg_color="transparent")
         self.label_bar.pack(side="left")
-        self.btn_add_label = ctk.CTkButton(
-            row2, text="+标签", width=54, height=30, corner_radius=15, font=self.f_tiny,
-            fg_color=C_SECONDARY, hover_color=C_SECONDARY_HOVER, text_color=C_SECONDARY_TEXT,
-            command=self._add_label_dialog,
+        self.btn_add_label = self._icon_button(
+            row2, "plus", self._add_label_dialog, "新增标签", width=32, height=30, icon_size=16,
         )
         self.btn_add_label.pack(side="left", padx=(4, 0))
 
         right = ctk.CTkFrame(row2, fg_color="transparent")
         right.pack(side="right")
         self.btn_commit = ctk.CTkButton(
-            right, text="添加标注", width=88, height=30, corner_radius=10, font=self.f_small,
+            right, text="添加标注", image=self._icon("plus", "#FFFFFF", 16), compound="left",
+            width=102, height=30, corner_radius=10, font=self.f_small,
             fg_color="#047857", hover_color="#065F46", text_color="white",
             command=self._commit_add_or_update,
         )
@@ -624,21 +699,6 @@ class HostApp(ctk.CTk):
         self.lbl_cursor_info = ctk.CTkLabel(foot, text="", font=self.f_tiny, text_color=C_MUTED, anchor="e")
         self.lbl_cursor_info.pack(side="right")
 
-    def _top_btn(self, parent, text: str, command, kind: str = "secondary", width: int = 60) -> ctk.CTkButton:
-        styles = {
-            "secondary": (C_SECONDARY, C_SECONDARY_HOVER, C_SECONDARY_TEXT),
-            "primary": ("#047857", "#065F46", "#FFFFFF"),
-            "danger": ("#FEE2E2", "#FECACA", "#B91C1C"),
-            "violet": ("#6D28D9", "#5B21B6", "#FFFFFF"),
-        }
-        fg, hover, txt = styles.get(kind, styles["secondary"])
-        btn = ctk.CTkButton(
-            parent, text=text, command=command, width=width, height=30, corner_radius=10,
-            font=self.f_small, fg_color=fg, hover_color=hover, text_color=txt,
-        )
-        btn.pack(side="right", padx=(6, 0))
-        return btn
-
     def _inline_entry(self, parent, width: int) -> ctk.CTkEntry:
         ent = ctk.CTkEntry(parent, width=width, height=30, font=self.f_mono, fg_color=C_INPUT, border_color=C_INPUT_BORDER, text_color=C_TEXT)
         ent.pack(side="right")
@@ -688,7 +748,7 @@ class HostApp(ctk.CTk):
 
     def _set_fw_button_busy(self, busy: bool) -> None:
         try:
-            self.btn_fw.configure(state="disabled" if busy else "normal", text="处理中" if busy else "放行")
+            self.btn_fw.configure(state="disabled" if busy else "normal")
         except Exception:
             pass
 
@@ -769,8 +829,8 @@ class HostApp(ctk.CTk):
             self.focus_set()
         except Exception:
             pass
-        self.btn_event.configure(text="请按下快捷键…")
-        self.btn_hotkey.configure(text="取消")
+        self.btn_event.configure(text="按下快捷键…")
+        self.btn_hotkey.configure(image=self._icon("clear_all", C_SECONDARY_TEXT, 16))
         self._set_status("按下新的快捷键（可带 Ctrl / Shift / Alt 组合），Esc 取消")
 
         def timeout() -> None:
@@ -784,16 +844,16 @@ class HostApp(ctk.CTk):
             return
         self._capturing_hotkey = False
         self._capture_token += 1
-        self.btn_event.configure(text=f"标记事件 ({self.settings.event_hotkey})")
-        self.btn_hotkey.configure(text="改键")
+        self.btn_event.configure(text=f"事件 ({self.settings.event_hotkey})")
+        self.btn_hotkey.configure(image=self._icon("keyboard", C_SECONDARY_TEXT, 16))
         self._set_status(status_text)
 
     def _apply_event_hotkey(self, combo: str) -> None:
         self._capturing_hotkey = False
         self._capture_token += 1
         combo = self.settings.set_event_hotkey(combo)
-        self.btn_event.configure(text=f"标记事件 ({combo})")
-        self.btn_hotkey.configure(text="改键")
+        self.btn_event.configure(text=f"事件 ({combo})")
+        self.btn_hotkey.configure(image=self._icon("keyboard", C_SECONDARY_TEXT, 16))
         self._set_status(f"事件快捷键已设为 {combo}")
 
     def _mark_event(self) -> None:
@@ -853,7 +913,8 @@ class HostApp(ctk.CTk):
 
     def _set_listen_controls(self, listening: bool) -> None:
         if listening:
-            self.btn_listen.configure(text="停止监听", fg_color="#DC2626", hover_color="#B91C1C")
+            self.btn_listen.configure(text="停止", image=self._icon("stop", "#FFFFFF", 18),
+                                      fg_color="#DC2626", hover_color="#B91C1C")
             try:
                 self.seg_mode.configure(state="disabled")
                 self.ent_host.configure(state="disabled")
@@ -861,7 +922,8 @@ class HostApp(ctk.CTk):
             except Exception:
                 pass
         else:
-            self.btn_listen.configure(text="开始监听", fg_color=C_BLUE, hover_color=C_BLUE_HOVER)
+            self.btn_listen.configure(text="监听", image=self._icon("broadcast", "#FFFFFF", 18),
+                                      fg_color=C_BLUE, hover_color=C_BLUE_HOVER)
             try:
                 self.seg_mode.configure(state="normal")
                 self.ent_host.configure(state="normal")
@@ -893,7 +955,8 @@ class HostApp(ctk.CTk):
             messagebox.showerror("录制失败", f"无法创建会话文件: {exc}")
             return
         self.recorder = rec
-        self.btn_record.configure(text="停止录制", fg_color="#DC2626", hover_color="#B91C1C")
+        self.btn_record.configure(text="停止", image=self._icon("stop", "#FFFFFF", 18),
+                                  fg_color="#DC2626", hover_color="#B91C1C")
         self._set_status(f"开始录制 → {folder.name}")
         self._update_periodic_ui(force=True)
 
@@ -903,7 +966,8 @@ class HostApp(ctk.CTk):
             return
         folder = rec.stop()
         self.recorder = None
-        self.btn_record.configure(text="开始录制", fg_color="#047857", hover_color="#065F46")
+        self.btn_record.configure(text="录制", image=self._icon("record", "#FFFFFF", 18),
+                                  fg_color="#047857", hover_color="#065F46")
         self._refresh_sessions()
         if folder is not None:
             self.last_saved_dir = folder
@@ -914,6 +978,55 @@ class HostApp(ctk.CTk):
             if do_load and meta.exists():
                 self._load_session(meta, switch=True)
         self._update_periodic_ui(force=True)
+
+    def _unload_session(self) -> None:
+        self.session = None
+        self.annotations = []
+        self.selected_ann_index = None
+        self.sel_range = None
+        self.view_xlim = None
+        self.cursor_s = None
+        self._edit_label = None
+        self._undo_stack.clear()
+        self._drag = None
+        self.ent_note.delete(0, "end")
+        self._set_commit_mode("add")
+        self._sync_entries_from_selection()
+        self._update_selection_label()
+        self._apply_chip_styles()
+        self.lbl_session_info.configure(text="未加载数据")
+        self.lbl_cursor_info.configure(text="")
+        self._refresh_annotation_tree()
+        self._render_annotation_plot()
+
+    def _delete_selected_session(self) -> None:
+        sel = self.session_list.curselection()
+        if not sel:
+            self._set_status("请先选择要删除的会话")
+            return
+        idx = int(sel[0])
+        if not (0 <= idx < len(self.session_paths)):
+            return
+        folder = self.session_paths[idx]
+        if self.recorder is not None and self.recorder.active and self.recorder.session_dir == folder:
+            self._set_status("正在录制的会话不能删除")
+            return
+        if not messagebox.askyesno(
+            "删除会话",
+            f"确定删除会话 {folder.name} 吗？\n该目录下的 raw.csv / meta.json / events.csv / annotations.csv 都会被删除，且无法撤销。",
+        ):
+            return
+        if self.session is not None and self.session.csv_path.parent == folder:
+            self._unload_session()
+        try:
+            shutil.rmtree(folder)
+        except OSError as exc:
+            messagebox.showerror("删除失败", str(exc))
+            return
+        if self.last_saved_dir == folder:
+            self.last_saved_dir = None
+        self._refresh_sessions()
+        self._set_status(f"已删除会话 {folder.name}")
 
     def _refresh_sessions(self) -> None:
         self.session_paths = list_sessions(SESSIONS_DIR)
@@ -1081,7 +1194,7 @@ class HostApp(ctk.CTk):
         self._edit_label = None
         self._sync_entries_from_selection()
         self.ent_note.delete(0, "end")
-        self.btn_commit.configure(text="添加标注")
+        self._set_commit_mode("add")
         self.lbl_cursor_info.configure(text="")
         self._update_selection_label()
         self._update_session_info_label()
@@ -1130,12 +1243,12 @@ class HostApp(ctk.CTk):
             if ann.label in self._selectable_labels():
                 self.current_label = ann.label
             self._apply_chip_styles()
-            self.btn_commit.configure(text="更新标注")
+            self._set_commit_mode("update")
         else:
             self.sel_range = None
             self._edit_label = None
             self.ent_note.delete(0, "end")
-            self.btn_commit.configure(text="添加标注")
+            self._set_commit_mode("add")
             self._apply_chip_styles()
         self.cursor_s = None
         self._sync_entries_from_selection()
@@ -1290,7 +1403,7 @@ class HostApp(ctk.CTk):
         self.cursor_s = None
         self._edit_label = None
         self.ent_note.delete(0, "end")
-        self.btn_commit.configure(text="添加标注")
+        self._set_commit_mode("add")
         self._apply_chip_styles()
         self._sync_entries_from_selection()
         self._update_selection_label()
@@ -1326,7 +1439,7 @@ class HostApp(ctk.CTk):
         if ann.label in self._selectable_labels():
             self.current_label = ann.label
         self._apply_chip_styles()
-        self.btn_commit.configure(text="更新标注")
+        self._set_commit_mode("update")
         self._update_selection_label()
         self._refresh_annotation_tree()
         self._render_annotation_plot()
@@ -1448,7 +1561,7 @@ class HostApp(ctk.CTk):
         self.selected_ann_index = next(i for i, a in enumerate(self.annotations) if a is ann)
         self._edit_label = label
         self.ent_note.delete(0, "end")
-        self.btn_commit.configure(text="更新标注")
+        self._set_commit_mode("update")
         self._save_annotations_auto()
         self._refresh_annotation_tree()
         self._update_session_info_label()
@@ -1473,7 +1586,7 @@ class HostApp(ctk.CTk):
             self.sel_range = None
             self._edit_label = None
             self.ent_note.delete(0, "end")
-            self.btn_commit.configure(text="添加标注")
+            self._set_commit_mode("add")
             self._apply_chip_styles()
             self._sync_entries_from_selection()
             self._update_selection_label()
@@ -1493,7 +1606,7 @@ class HostApp(ctk.CTk):
         self.sel_range = None
         self._edit_label = None
         self.ent_note.delete(0, "end")
-        self.btn_commit.configure(text="添加标注")
+        self._set_commit_mode("add")
         self._apply_chip_styles()
         self._sync_entries_from_selection()
         self._update_selection_label()
@@ -1778,7 +1891,7 @@ class HostApp(ctk.CTk):
             if self.selected_ann_index is not None:
                 self.selected_ann_index = None
                 self._edit_label = None
-                self.btn_commit.configure(text="添加标注")
+                self._set_commit_mode("add")
                 self.ent_note.delete(0, "end")
                 self._apply_chip_styles()
             self.sel_range = (s, e)
@@ -1825,7 +1938,7 @@ class HostApp(ctk.CTk):
                 self.sel_range = None
                 self._edit_label = None
                 self.ent_note.delete(0, "end")
-                self.btn_commit.configure(text="添加标注")
+                self._set_commit_mode("add")
                 self._apply_chip_styles()
                 self._sync_entries_from_selection()
                 self._update_selection_label()
@@ -1856,7 +1969,7 @@ class HostApp(ctk.CTk):
             self._render_annotation_plot()
             return
 
-        self.btn_commit.configure(text="添加标注")
+        self._set_commit_mode("add")
         self._refresh_annotation_tree()
         self._render_annotation_plot()
         self._set_status(f"已选 {s:.2f}–{e:.2f} s，按 Enter 添加「{self.current_label}」")
