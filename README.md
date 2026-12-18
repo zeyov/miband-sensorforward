@@ -28,6 +28,7 @@
 ## 下载与运行
 
 - **发布包**：[GitHub Releases](https://github.com/zeyov/miband-sensorforward/releases) 提供 `sensor-forward-release.apk`（Android）与 `sensor-forward-release.rpk`（手环）。APK 与 RPK 使用同一签名证书（CN=Sensor Forward），升级前请卸载旧版本。
+- **手势控制 APK**：[v2.0.0 发布页](https://github.com/zeyov/miband-sensorforward/releases/tag/v2.0.0) 提供 `gesture-release.apk`（独立手势控制 App，与旧版同包名同签名，可直接覆盖安装，RPK 无需修改）。
 - **手机端**：安装 APK 并登录小米运动健康、保持手环连接。
 - **PC 上位机**（Python 3.12）：
 
