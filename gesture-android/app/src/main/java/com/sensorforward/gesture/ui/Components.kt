@@ -291,11 +291,9 @@ fun LiquidGlassTabBar(
 }
 
 @Composable
-fun ScreenHeader(overline: String, title: String, subtitle: String? = null, trailing: (@Composable RowScope.() -> Unit)? = null) {
-    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Bottom) {
+fun ScreenHeader(title: String, subtitle: String? = null, trailing: (@Composable RowScope.() -> Unit)? = null) {
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
-            Text(overline.uppercase(), color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 2.sp)
-            Spacer(Modifier.height(3.dp))
             Text(title, style = MaterialTheme.typography.headlineMedium)
             if (!subtitle.isNullOrBlank()) {
                 Spacer(Modifier.height(4.dp))
@@ -303,6 +301,42 @@ fun ScreenHeader(overline: String, title: String, subtitle: String? = null, trai
             }
         }
         if (trailing != null) trailing()
+    }
+}
+
+@Composable
+fun CircleIconButton(
+    icon: ImageVector,
+    contentDescription: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    selected: Boolean = false,
+    enabled: Boolean = true,
+) {
+    val cs = MaterialTheme.colorScheme
+    Box(
+        modifier = modifier
+            .size(44.dp)
+            .clip(CircleShape)
+            .background(
+                when {
+                    selected -> cs.primary
+                    else -> cs.surfaceVariant
+                }
+            )
+            .clickable(enabled = enabled, onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = contentDescription,
+            tint = when {
+                !enabled -> cs.onSurfaceVariant.copy(alpha = 0.4f)
+                selected -> cs.onPrimary
+                else -> cs.onSurface
+            },
+            modifier = Modifier.size(20.dp),
+        )
     }
 }
 

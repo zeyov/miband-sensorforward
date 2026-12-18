@@ -1,8 +1,13 @@
 package com.sensorforward.gesture.ui
 
+import android.Manifest
 import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -11,13 +16,24 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Accessibility
+import androidx.compose.material.icons.rounded.AutoMode
+import androidx.compose.material.icons.rounded.BatteryFull
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.ChevronRight
+import androidx.compose.material.icons.rounded.DarkMode
+import androidx.compose.material.icons.rounded.Layers
+import androidx.compose.material.icons.rounded.LightMode
+import androidx.compose.material.icons.rounded.Notifications
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -31,13 +47,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.sensorforward.gesture.AppPrefs
 import com.sensorforward.gesture.GestureUiState
-import com.sensorforward.gesture.service.GestureControlService
 import kotlin.math.roundToInt
 
 @Composable
@@ -54,6 +70,9 @@ fun SettingsScreen(
     val notificationsGranted = remember(resumeTick) { Permissions.notificationsGranted(context) }
     val accessibilityGranted = remember(resumeTick) { Permissions.accessibilityGranted(context) }
     val batteryIgnored = remember(resumeTick) { Permissions.batteryIgnored(context) }
+    val notificationPermission = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { }
 
     Column(
         modifier = Modifier
@@ -64,71 +83,69 @@ fun SettingsScreen(
             .padding(top = 14.dp, bottom = 120.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
-        ScreenHeader(overline = "SETTINGS", title = "设置", subtitle = "权限、外观与触发灵敏度")
+        ScreenHeader(title = "设置")
 
-        GlassCard {
-            SectionHeader("权限检查", "按顺序开启即可后台常驻")
-            Spacer(Modifier.height(10.dp))
+        GlassCard(padding = PaddingValues(horizontal = 14.dp, vertical = 8.dp)) {
             PermissionRow(
+                icon = Icons.Rounded.Notifications,
                 title = "通知",
-                detail = if (notificationsGranted) "已允许，前台常驻通知可显示" else "Android 13+ 需要允许通知",
                 granted = notificationsGranted,
-                actionText = if (notificationsGranted) "已开启" else "去开启",
-                onAction = { Permissions.openAppSettings(context) },
+                onAction = {
+                    if (Build.VERSION.SDK_INT >= 33) notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+                    else Permissions.openAppSettings(context)
+                },
             )
             PermissionRow(
+                icon = Icons.Rounded.Layers,
                 title = "悬浮窗",
-                detail = if (overlayGranted) "已允许，顶部显示黑色胶囊" else "显示在其他应用上层，用于顶部胶囊",
                 granted = overlayGranted,
-                actionText = if (overlayGranted) "已开启" else "去开启",
                 onAction = { Permissions.openOverlaySettings(context) },
             )
             PermissionRow(
+                icon = Icons.Rounded.Accessibility,
                 title = "无障碍服务",
-                detail = if (accessibilityGranted) "已开启，可执行返回 / 主页 / 滑动 / 锁屏 / 截屏" else "返回、主页、滑动等系统操作需要",
                 granted = accessibilityGranted,
-                actionText = if (accessibilityGranted) "已开启" else "去开启",
                 onAction = { Permissions.openAccessibilitySettings(context) },
             )
             PermissionRow(
-                title = "忽略电池优化",
-                detail = if (batteryIgnored) "已加入白名单，降低后台被杀概率" else "建议加入白名单以保持长连接",
+                icon = Icons.Rounded.BatteryFull,
+                title = "电池优化",
                 granted = batteryIgnored,
-                actionText = if (batteryIgnored) "已开启" else "去开启",
                 onAction = { Permissions.requestIgnoreBattery(context) },
-                last = true,
             )
         }
 
-        GlassCard {
-            SectionHeader("外观")
-            Spacer(Modifier.height(10.dp))
-            listOf(
-                AppPrefs.THEME_SYSTEM to "跟随系统",
-                AppPrefs.THEME_LIGHT to "浅色",
-                AppPrefs.THEME_DARK to "深色",
-            ).forEach { (mode, label) ->
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable { onThemeModeChange(mode) }
-                        .padding(vertical = 5.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    RadioButton(selected = themeMode == mode, onClick = { onThemeModeChange(mode) })
-                    Text(label, fontSize = 14.sp)
-                }
-            }
-            Spacer(Modifier.height(6.dp))
+        GlassCard(padding = PaddingValues(horizontal = 18.dp, vertical = 14.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f)) {
-                    Text("悬浮胶囊", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
-                    Text(
-                        if (!overlayGranted) "需要先开启悬浮窗权限" else "运行时在屏幕顶部显示黑色胶囊",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                Icon(Icons.Rounded.AutoMode, contentDescription = null, modifier = Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                Spacer(Modifier.width(12.dp))
+                Text("主题", fontWeight = FontWeight.SemiBold, fontSize = 15.sp, modifier = Modifier.weight(1f))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    CircleIconButton(
+                        icon = Icons.Rounded.AutoMode,
+                        contentDescription = "跟随系统",
+                        selected = themeMode == AppPrefs.THEME_SYSTEM,
+                        onClick = { onThemeModeChange(AppPrefs.THEME_SYSTEM) },
+                    )
+                    CircleIconButton(
+                        icon = Icons.Rounded.LightMode,
+                        contentDescription = "浅色",
+                        selected = themeMode == AppPrefs.THEME_LIGHT,
+                        onClick = { onThemeModeChange(AppPrefs.THEME_LIGHT) },
+                    )
+                    CircleIconButton(
+                        icon = Icons.Rounded.DarkMode,
+                        contentDescription = "深色",
+                        selected = themeMode == AppPrefs.THEME_DARK,
+                        onClick = { onThemeModeChange(AppPrefs.THEME_DARK) },
                     )
                 }
+            }
+            Spacer(Modifier.height(12.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Rounded.Layers, contentDescription = null, modifier = Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                Spacer(Modifier.width(12.dp))
+                Text("悬浮窗", fontWeight = FontWeight.SemiBold, fontSize = 15.sp, modifier = Modifier.weight(1f))
                 Switch(
                     checked = overlayEnabled,
                     onCheckedChange = { enabled ->
@@ -140,9 +157,9 @@ fun SettingsScreen(
             }
         }
 
-        GlassCard {
+        GlassCard(padding = PaddingValues(horizontal = 18.dp, vertical = 14.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                SectionHeader("触发阈值", "连续 3 帧稳定且置信度达标才触发", Modifier.weight(1f))
+                Text("触发阈值", fontWeight = FontWeight.SemiBold, fontSize = 15.sp, modifier = Modifier.weight(1f))
                 Text("${(threshold * 100).roundToInt()}%", fontWeight = FontWeight.Bold, fontSize = 15.sp)
             }
             Slider(
@@ -154,74 +171,58 @@ fun SettingsScreen(
                 valueRange = 0.35f..0.95f,
                 steps = 11,
             )
+        }
+
+        if (state.message.isNotBlank()) {
             Text(
-                "阈值越高误触越少，但手势需要更标准；当前防抖窗口 0.9s。",
+                state.message,
                 style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                color = MaterialTheme.colorScheme.error,
+                modifier = Modifier.padding(horizontal = 4.dp),
             )
         }
 
-        GlassCard {
-            SectionHeader("常驻与兼容", "与腕上 RPK 直连，不修改 RPK")
-            Spacer(Modifier.height(8.dp))
-            InfoLine("包名", "com.sensorforward.bridge")
-            InfoLine("版本", "${state.config?.modelFile?.let { "2.0.0" } ?: "2.0.0"} · ${Build.MODEL}")
-            InfoLine("采样链路", "手环 20ms 原始流 → 25Hz 重采样 → 20 帧窗口")
-            InfoLine("标签窗口", "12 帧（0.48s）")
-            InfoLine("通知样式", "常驻前台通知 + 胶囊布局")
-            InfoLine("自启动", "开机后若上次处于运行状态会自动恢复")
-            Spacer(Modifier.height(10.dp))
-            Text(
-                "部分系统（HyperOS / MIUI）还需要在系统设置中允许应用自启动与后台运行，才能获得最佳保活效果。",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            if (state.message.isNotBlank()) {
-                Spacer(Modifier.height(10.dp))
-                Text(state.message, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
-            }
-        }
+        Text(
+            "v2.0.0",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
+            modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+            textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+        )
     }
 }
 
 @Composable
 private fun PermissionRow(
+    icon: ImageVector,
     title: String,
-    detail: String,
     granted: Boolean,
-    actionText: String,
     onAction: () -> Unit,
-    last: Boolean = false,
 ) {
+    val cs = MaterialTheme.colorScheme
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(vertical = 8.dp),
+            .clip(RoundedCornerShape(14.dp))
+            .clickable(enabled = !granted, onClick = onAction)
+            .padding(vertical = 8.dp, horizontal = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        StatusPill(if (granted) "已允许" else "未开启", if (granted) Color(0xFF34D399) else Color(0xFFFBBF24))
-        Spacer(Modifier.width(10.dp))
-        Column(Modifier.weight(1f)) {
-            Text(title, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
-            Text(detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Box(
+            modifier = Modifier
+                .size(36.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .background(cs.surfaceVariant),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(icon, contentDescription = null, tint = cs.onSurface, modifier = Modifier.size(18.dp))
         }
-        Spacer(Modifier.width(8.dp))
-        SmallActionButton(actionText, onClick = onAction, enabled = !granted)
-    }
-    if (!last) {
-        Spacer(Modifier.height(2.dp))
-    }
-}
-
-@Composable
-private fun InfoLine(label: String, value: String) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(vertical = 5.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Text(label, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.width(82.dp))
-        Text(value, fontSize = 12.sp, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
+        Spacer(Modifier.width(12.dp))
+        Text(title, fontWeight = FontWeight.SemiBold, fontSize = 15.sp, modifier = Modifier.weight(1f))
+        if (granted) {
+            Icon(Icons.Rounded.CheckCircle, contentDescription = "已开启", tint = Color(0xFF34D399), modifier = Modifier.size(20.dp))
+        } else {
+            Icon(Icons.Rounded.ChevronRight, contentDescription = "去开启", tint = cs.onSurfaceVariant)
+        }
     }
 }

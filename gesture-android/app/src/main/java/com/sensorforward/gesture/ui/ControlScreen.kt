@@ -1,11 +1,15 @@
 package com.sensorforward.gesture.ui
 
+import android.Manifest
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -20,7 +24,14 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Accessibility
+import androidx.compose.material.icons.rounded.BatteryFull
+import androidx.compose.material.icons.rounded.Layers
+import androidx.compose.material.icons.rounded.Link
+import androidx.compose.material.icons.rounded.Memory
+import androidx.compose.material.icons.rounded.Notifications
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -36,12 +47,12 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.sensorforward.gesture.GestureUiState
-import com.sensorforward.gesture.service.GestureControlService
 import kotlin.math.roundToInt
 
 @Composable
@@ -56,13 +67,21 @@ fun ControlScreen(
     val scroll = rememberScrollState()
     val cfg = state.config
     val dark = MaterialTheme.colorScheme.background.luminanceIsDark()
-    val missing = remember(resumeTick, state.serviceRunning) {
+    val notificationPermission = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { }
+    val missing = remember(resumeTick) {
         buildList {
-            if (!Permissions.notificationsGranted(context)) add("通知")
-            if (!Permissions.overlayGranted(context)) add("悬浮窗")
-            if (!Permissions.accessibilityGranted(context)) add("无障碍")
-            if (!Permissions.batteryIgnored(context)) add("电池")
+            if (!Permissions.notificationsGranted(context)) add("notify")
+            if (!Permissions.overlayGranted(context)) add("overlay")
+            if (!Permissions.accessibilityGranted(context)) add("accessibility")
+            if (!Permissions.batteryIgnored(context)) add("battery")
         }
+    }
+    val backendShort = when {
+        state.backend.contains("NPU") -> "NPU"
+        state.backend == "CPU" -> "CPU"
+        else -> "—"
     }
 
     Column(
@@ -72,80 +91,52 @@ fun ControlScreen(
             .verticalScroll(scroll)
             .padding(horizontal = 20.dp)
             .padding(top = 14.dp, bottom = 120.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
         ScreenHeader(
-            overline = "GESTURE",
             title = "手势控制",
-            subtitle = if (state.serviceRunning) "前台运行中" else "未启动",
-            trailing = {
-                StatusPill(
-                    text = if (state.overlayActive) "悬浮胶囊" else if (state.serviceRunning) "通知胶囊" else "离线",
-                    dot = when {
-                        !state.serviceRunning -> Color(0xFF9CA3AF)
-                        state.bandReady -> Color(0xFF34D399)
-                        else -> Color(0xFFFBBF24)
-                    },
-                )
+            subtitle = when {
+                !state.serviceRunning -> "未启动"
+                state.bandReady -> state.deviceName.ifBlank { "手环已连接" }
+                else -> state.bandStatus
             },
         )
 
-        // Dynamic-island style preview capsule.
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(56.dp)
-                .clip(RoundedCornerShape(28.dp))
-                .background(Color(0xFF0A0A0C)),
-            contentAlignment = Alignment.Center,
-        ) {
-            val isDefault = state.topLabel == "待机" || state.topLabel == cfg?.defaultClass || state.topLabel.isBlank()
-            val label = if (isDefault) "手势待机" else state.topLabel
-            val dotColor = if (isDefault || cfg == null) Color(0xFF9CA3AF) else Color(cfg.colorFor(state.topLabel))
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Box(Modifier.size(9.dp).clip(CircleShape).background(dotColor))
-                Spacer(Modifier.width(10.dp))
-                Text(label, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 15.sp)
-                if (!isDefault) {
-                    Spacer(Modifier.width(8.dp))
-                    Text("${(state.topConfidence * 100).roundToInt()}%", color = Color(0xB3FFFFFF), fontSize = 12.sp)
-                }
-                if (state.lastAction.isNotBlank()) {
-                    Spacer(Modifier.width(10.dp))
-                    Text("· ${state.lastAction}", color = Color(0xB3FFFFFF), fontSize = 12.sp, maxLines = 1)
-                }
-            }
-        }
-
-        // Primary control card.
-        GlassCard(padding = androidx.compose.foundation.layout.PaddingValues(20.dp)) {
+        GlassCard(padding = PaddingValues(20.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
                     Text(
-                        if (state.serviceRunning) "识别中" else "准备就绪",
+                        if (state.serviceRunning) "识别中" else "待机",
                         style = MaterialTheme.typography.titleLarge,
                     )
                     Spacer(Modifier.height(4.dp))
                     Text(
-                        when {
-                            state.serviceRunning && state.bandReady -> "手环已连接 · ${state.deviceName.ifBlank { "小米手环" }}"
-                            state.serviceRunning -> state.bandStatus
-                            else -> "启动后保持手环 RPK 在前台"
-                        },
+                        if (state.serviceRunning) "保持手环 RPK 在前台" else "启动后保持手环 RPK 在前台",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
-                InfoBadge("后端", state.backend)
             }
-            Spacer(Modifier.height(16.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                StatTile("连接", if (state.bandReady) "在线" else "等待", Modifier.weight(1f))
-                StatTile("推理", if (state.inferenceMs > 0f) "${"%.1f".format(state.inferenceMs)} ms" else "—", Modifier.weight(1f))
-                StatTile("来源", if (state.modelSource == "custom") "自定义" else "内置", Modifier.weight(1f))
+            Spacer(Modifier.height(14.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                MiniStat(
+                    icon = Icons.Rounded.Link,
+                    text = if (state.bandReady) "已连接" else "等待",
+                    modifier = Modifier.weight(1f),
+                )
+                MiniStat(
+                    icon = Icons.Rounded.Speed,
+                    text = if (state.inferenceMs > 0f) "${"%.1f".format(state.inferenceMs)}ms" else "—",
+                    modifier = Modifier.weight(1f),
+                )
+                MiniStat(
+                    icon = Icons.Rounded.Memory,
+                    text = backendShort,
+                    modifier = Modifier.weight(1f),
+                )
             }
             if (state.message.isNotBlank()) {
-                Spacer(Modifier.height(12.dp))
+                Spacer(Modifier.height(10.dp))
                 val isError = state.message.contains("失败") || state.message.contains("错误") || state.message.contains("异常") || state.message.contains("无法")
                 Text(
                     state.message,
@@ -153,9 +144,9 @@ fun ControlScreen(
                     style = MaterialTheme.typography.bodySmall,
                 )
             }
-            Spacer(Modifier.height(18.dp))
+            Spacer(Modifier.height(16.dp))
             MonochromeButton(
-                text = if (state.serviceRunning) "停止手势控制" else "启动手势控制",
+                text = if (state.serviceRunning) "停止" else "启动",
                 onClick = if (state.serviceRunning) onStop else onStart,
                 modifier = Modifier.fillMaxWidth(),
                 inverted = state.serviceRunning,
@@ -164,41 +155,48 @@ fun ControlScreen(
         }
 
         if (missing.isNotEmpty()) {
-            GlassCard(padding = androidx.compose.foundation.layout.PaddingValues(16.dp)) {
-                Text("待开启", style = MaterialTheme.typography.titleMedium)
-                Spacer(Modifier.height(8.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    missing.forEach { name ->
-                        SmallActionButton(text = name) {
-                            when (name) {
-                                "悬浮窗" -> Permissions.openOverlaySettings(context)
-                                "无障碍" -> Permissions.openAccessibilitySettings(context)
-                                "电池" -> Permissions.requestIgnoreBattery(context)
-                                "通知" -> Permissions.openAppSettings(context)
-                            }
-                        }
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                missing.forEach { key ->
+                    when (key) {
+                        "notify" -> CircleIconButton(
+                            icon = Icons.Rounded.Notifications,
+                            contentDescription = "开启通知权限",
+                            onClick = {
+                                if (Build.VERSION.SDK_INT >= 33) notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                else Permissions.openAppSettings(context)
+                            },
+                        )
+                        "overlay" -> CircleIconButton(
+                            icon = Icons.Rounded.Layers,
+                            contentDescription = "开启悬浮窗权限",
+                            onClick = { Permissions.openOverlaySettings(context) },
+                        )
+                        "accessibility" -> CircleIconButton(
+                            icon = Icons.Rounded.Accessibility,
+                            contentDescription = "开启无障碍服务",
+                            onClick = { Permissions.openAccessibilitySettings(context) },
+                        )
+                        "battery" -> CircleIconButton(
+                            icon = Icons.Rounded.BatteryFull,
+                            contentDescription = "忽略电池优化",
+                            onClick = { Permissions.requestIgnoreBattery(context) },
+                        )
                     }
                 }
-                Spacer(Modifier.height(6.dp))
-                Text(
-                    "悬浮窗用于顶部黑色胶囊；无障碍用于返回、滑动、锁屏等系统操作；电池白名单用于后台常驻。",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
             }
         }
 
-        // Live probabilities.
         GlassCard {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                SectionHeader("实时分布", "最近 0.48s 标签窗口", Modifier.weight(1f))
+                Text("实时分布", style = MaterialTheme.typography.titleMedium)
+                Spacer(Modifier.weight(1f))
                 if (cfg != null) {
-                    Text("${cfg.windowFrames} 帧 · ${"%.1f".format(cfg.windowSeconds)}s", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text("${"%.1f".format(cfg.windowSeconds)}s", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
-            Spacer(Modifier.height(16.dp))
+            Spacer(Modifier.height(14.dp))
             if (cfg == null) {
-                Text("模型配置未加载", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text("—", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             } else {
                 val probs = state.probabilities
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -207,10 +205,10 @@ fun ControlScreen(
                         probs = probs,
                         colorFor = { cfg.colorFor(it) },
                         dark = dark,
-                        modifier = Modifier.size(124.dp),
+                        modifier = Modifier.size(120.dp),
                     )
-                    Spacer(Modifier.width(18.dp))
-                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                    Spacer(Modifier.width(16.dp))
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         cfg.classes.forEachIndexed { index, name ->
                             val p = probs.getOrElse(index) { 0f }
                             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -229,53 +227,21 @@ fun ControlScreen(
                 }
             }
         }
-
-        // Device information.
-        GlassCard {
-            SectionHeader("设备", state.deviceName.ifBlank { "尚未发现手环" })
-            Spacer(Modifier.height(10.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                StatTile("手环", state.bandStatus, Modifier.weight(1f))
-                StatTile("RPK", when (state.wearAppInstalled) { true -> "已安装"; false -> "未检测到"; null -> "—" }, Modifier.weight(1f))
-            }
-        }
     }
 }
 
 @Composable
-fun StatusPill(text: String, dot: Color) {
+private fun MiniStat(icon: ImageVector, text: String, modifier: Modifier = Modifier) {
     Row(
-        modifier = Modifier
-            .clip(RoundedCornerShape(50))
+        modifier = modifier
+            .clip(RoundedCornerShape(14.dp))
             .background(MaterialTheme.colorScheme.surfaceVariant)
-            .padding(horizontal = 11.dp, vertical = 6.dp),
+            .padding(horizontal = 10.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Box(Modifier.size(7.dp).clip(CircleShape).background(dot))
+        Icon(icon, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(15.dp))
         Spacer(Modifier.width(6.dp))
-        Text(text, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onSurfaceVariant)
-    }
-}
-
-@Composable
-fun InfoBadge(title: String, value: String) {
-    Column(horizontalAlignment = Alignment.End) {
-        Text(title, fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        Text(value, fontSize = 13.sp, fontWeight = FontWeight.Bold)
-    }
-}
-
-@Composable
-fun StatTile(label: String, value: String, modifier: Modifier = Modifier) {
-    Column(
-        modifier = modifier
-            .clip(RoundedCornerShape(16.dp))
-            .background(MaterialTheme.colorScheme.surfaceVariant)
-            .padding(horizontal = 12.dp, vertical = 10.dp),
-    ) {
-        Text(label, fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        Spacer(Modifier.height(2.dp))
-        Text(value, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+        Text(text, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
     }
 }
 
