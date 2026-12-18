@@ -362,21 +362,26 @@ class HostApp(ctk.CTk):
         self.grid_columnconfigure(0, weight=1)
         self.grid_rowconfigure(1, weight=1)
 
-        # ---------- header ----------
+        # ---------- header: top-right status icons only ----------
         header = ctk.CTkFrame(self, fg_color="transparent")
-        header.grid(row=0, column=0, sticky="ew", padx=16, pady=(10, 2))
-        header.grid_columnconfigure(1, weight=1)
-        ctk.CTkLabel(header, text="SENSOR FORWARD", font=self.f_title, text_color=C_TEXT).grid(
-            row=0, column=0, sticky="w"
+        header.grid(row=0, column=0, sticky="ew", padx=16, pady=(8, 0))
+        header.grid_columnconfigure(0, weight=1)
+        chip_kw = dict(text="", corner_radius=14, height=28, width=34, fg_color=C_PILL)
+        self.chip_listen = ctk.CTkLabel(
+            header, image=self._icon("broadcast", C_FAINT, 16), **chip_kw,
         )
-        chip_kw = dict(font=self.f_small, corner_radius=15, height=28, width=72,
-                       fg_color=C_PILL, text_color=C_MUTED)
-        self.chip_listen = ctk.CTkLabel(header, text="监听", **chip_kw)
-        self.chip_listen.grid(row=0, column=2, sticky="e", padx=(0, 6))
-        self.chip_record = ctk.CTkLabel(header, text="录制", **chip_kw)
-        self.chip_record.grid(row=0, column=3, sticky="e", padx=(0, 6))
-        self.chip_action = ctk.CTkLabel(header, text="识别", **chip_kw)
-        self.chip_action.grid(row=0, column=4, sticky="e")
+        self.chip_listen.grid(row=0, column=1, sticky="e", padx=(0, 6))
+        self._attach_tooltip(self.chip_listen, "监听 · 关闭")
+        self.chip_record = ctk.CTkLabel(
+            header, image=self._icon("record", C_FAINT, 16), **chip_kw,
+        )
+        self.chip_record.grid(row=0, column=2, sticky="e", padx=(0, 6))
+        self._attach_tooltip(self.chip_record, "录制 · 关闭")
+        self.chip_action = ctk.CTkLabel(
+            header, image=self._icon("activity", C_FAINT, 16), **chip_kw,
+        )
+        self.chip_action.grid(row=0, column=3, sticky="e")
+        self._attach_tooltip(self.chip_action, "识别 · 关闭")
 
         # ---------- main area ----------
         main = ctk.CTkFrame(self, fg_color="transparent")
@@ -422,7 +427,7 @@ class HostApp(ctk.CTk):
             card, values=["UDP", "TCP"], variable=self.var_mode, height=30, font=self.f_small,
             selected_color="#AFCBFF", selected_hover_color="#9CC0FF",
             unselected_color=C_PILL, unselected_hover_color=C_SECONDARY_HOVER,
-            text_color=C_TEXT, fg_color=C_PILL,
+            text_color=C_TEXT, text_color_disabled=C_TEXT, fg_color=C_PILL,
         )
         self.seg_mode.pack(fill="x", padx=12, pady=(4, 8))
         self.seg_mode.set(DEFAULT_MODE)
@@ -971,11 +976,13 @@ class HostApp(ctk.CTk):
         worker = self.action_worker
         return worker is not None and worker.running
 
-    def _style_chip(self, chip, active: bool, active_bg: str, active_fg: str) -> None:
+    def _style_chip(self, chip, icon_name: str, active: bool, active_bg: str,
+                    active_fg: str, label: str) -> None:
         chip.configure(
+            image=self._icon(icon_name, active_fg if active else C_FAINT, 16),
             fg_color=active_bg if active else C_PILL,
-            text_color=active_fg if active else C_MUTED,
         )
+        self._set_tooltip(chip, f"{label} · {'开启' if active else '关闭'}")
 
     def _configure_mode_button(self, btn, text: str, icon_name: str, enabled: bool,
                                kind: str, tooltip: str) -> None:
@@ -1090,9 +1097,9 @@ class HostApp(ctk.CTk):
             )
             self._set_tooltip(self.btn_event, "识别中不可用" if recognizing else "录制中可用")
 
-        self._style_chip(self.chip_listen, listening, "#DBEAFE", "#1D4ED8")
-        self._style_chip(self.chip_record, recording, "#FEE2E2", "#B91C1C")
-        self._style_chip(self.chip_action, recognizing, "#EDE9FE", "#6D28D9")
+        self._style_chip(self.chip_listen, "broadcast", listening, "#DBEAFE", "#1D4ED8", "监听")
+        self._style_chip(self.chip_record, "record", recording, "#FEE2E2", "#B91C1C", "录制")
+        self._style_chip(self.chip_action, "activity", recognizing, "#EDE9FE", "#6D28D9", "识别")
 
     def _set_action_display(self, state: str, pred: Optional[ActionPrediction] = None) -> None:
         if state == "active" and pred is not None:
@@ -1389,12 +1396,6 @@ class HostApp(ctk.CTk):
         rx = self.receiver
         stats = self.parser.stats
         hz = len(self.hz_times) / 2.0
-        rec_active = self.recorder is not None and self.recorder.active
-        recognizing = self._action_running()
-
-        self._style_chip(self.chip_listen, rx.running, "#DBEAFE", "#1D4ED8")
-        self._style_chip(self.chip_record, rec_active, "#FEE2E2", "#B91C1C")
-        self._style_chip(self.chip_action, recognizing, "#EDE9FE", "#6D28D9")
 
         if rx.running:
             host, port = rx.bound_address()
