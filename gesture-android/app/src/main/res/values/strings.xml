@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">手势控制</string>
+    <string name="accessibility_label">手势控制 · 系统操作</string>
+    <string name="accessibility_description">用于执行手势映射的返回、主页、最近任务、滚动、点击、锁屏和通知栏操作。仅在用户开启手势控制并触发已映射手势时执行对应操作，不读取屏幕内容。</string>
+    <string name="notification_channel_name">手势控制</string>
+    <string name="notification_channel_desc">手环手势识别与操作状态</string>
+    <string name="notification_title">手势控制</string>
+</resources>

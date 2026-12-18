@@ -45,6 +45,10 @@ android/app/build/
 android/.kotlin/
 android/captures/
 android/local.properties
+gesture-android/local.properties
+gesture-android/build/
+gesture-android/app/build/
+gesture-android/.kotlin/
 *.apk
 *.aab
 *.ap_

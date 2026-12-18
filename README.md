@@ -19,6 +19,7 @@
 | --- | --- |
 | `rpk/` | 手环端 Vela QuickApp |
 | `android/` | 手机端 Android App（Jetpack Compose） |
+| `gesture-android/` | 独立的手势控制 Android App：板端实时识别手势并执行手机操作，说明见 [`gesture-android/README.md`](gesture-android/README.md) |
 | `host/` | PC 上位机（Python + CustomTkinter），用法见 [`host/README.md`](host/README.md) |
 | `ml/` | 动作识别模型训练、导出与回放，说明见 [`ml/README.md`](ml/README.md) |
 | `tools/` | 构建辅助脚本与工具 |
@@ -44,6 +45,7 @@ host\.venv\Scripts\python.exe host\run.py
 
 - 上位机使用、标注交互、数据格式和防火墙问题排查：[`host/README.md`](host/README.md)
 - 动作识别模型结构、训练与评估：[`ml/README.md`](ml/README.md)
+- 手势控制 Android App（独立 APK，不改动 RPK）：[`gesture-android/README.md`](gesture-android/README.md)
 
 ## 构建
 
@@ -64,5 +66,9 @@ ml\.venv-xpu\Scripts\python.exe -m unittest discover -s ml/tests -t . -v
 
 # Android
 cd android
+.\gradlew.bat :app:testDebugUnitTest
+
+# 手势控制 Android App
+cd gesture-android
 .\gradlew.bat :app:testDebugUnitTest
 ```

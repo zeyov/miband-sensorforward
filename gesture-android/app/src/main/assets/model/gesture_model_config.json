@@ -1,0 +1,47 @@
+{
+  "format": "sensor-forward-gesture-litert-v1",
+  "classes": [
+    "静止",
+    "顺时针",
+    "逆时针",
+    "响指",
+    "上下晃动",
+    "左转手腕",
+    "右转手腕"
+  ],
+  "colors": {
+    "静止": "#F472B6",
+    "顺时针": "#FBBF24",
+    "逆时针": "#34D399",
+    "响指": "#A78BFA",
+    "上下晃动": "#60A5FA",
+    "左转手腕": "#FB923C",
+    "右转手腕": "#2DD4BF"
+  },
+  "sample_rate_hz": 25.0,
+  "dt_s": 0.04,
+  "window_frames": 20,
+  "window_seconds": 0.8,
+  "label_window_frames": 12,
+  "label_window_seconds": 0.48,
+  "gap_threshold_s": 0.15,
+  "label_overlap_threshold": 0.6,
+  "feature_channels": [
+    "x",
+    "y",
+    "z",
+    "mag",
+    "gap"
+  ],
+  "model_file": "gesture_model.tflite",
+  "input_shape": [
+    1,
+    5,
+    20
+  ],
+  "source_torchscript": "action/model.pt",
+  "training": {
+    "classes": 7,
+    "num_classes": 7
+  }
+}

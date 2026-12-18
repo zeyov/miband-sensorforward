@@ -1,0 +1,103 @@
+package com.sensorforward.gesture.model
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class GestureLogicTest {
+    private val classes = listOf("静止", "顺时针", "逆时针", "响指", "上下晃动", "左转手腕", "右转手腕")
+
+    @Test
+    fun configParsesBundledShape() {
+        val json = """
+        {
+          "classes": ["静止", "顺时针", "逆时针", "响指", "上下晃动", "左转手腕", "右转手腕"],
+          "colors": {"静止": "#F472B6", "顺时针": "#FBBF24"},
+          "sample_rate_hz": 25.0,
+          "dt_s": 0.04,
+          "window_frames": 20,
+          "label_window_frames": 12,
+          "gap_threshold_s": 0.15,
+          "model_file": "gesture_model.tflite"
+        }
+        """.trimIndent()
+        val cfg = GestureModelConfig.fromJson(json)
+        assertEquals(7, cfg.classes.size)
+        assertEquals("静止", cfg.defaultClass)
+        assertEquals(20, cfg.windowFrames)
+        assertEquals(12, cfg.labelWindowFrames)
+        assertEquals(0.8, cfg.windowSeconds, 1e-9)
+        assertEquals(0.48, cfg.labelWindowSeconds, 1e-9)
+        assertEquals(25.0, cfg.sampleRateHz, 1e-9)
+        assertEquals("gesture_model.tflite", cfg.modelFile)
+    }
+
+    @Test
+    fun encoderEmits25HzFramesAndChannelMajorWindow() {
+        val enc = StreamingWindowEncoder(25.0, 20, 0.15)
+        // 50 Hz samples: x = t seconds, y = 0, z = 0
+        var emitted = 0
+        for (i in 0 until 60) {
+            val tMs = i * 20L
+            emitted += enc.pushSample(tMs, i * 0.02f, 0f, 0f)
+        }
+        assertEquals(30, emitted) // tLast=1.18s -> grid frames 0, 0.04 ... 1.16
+        assertTrue(enc.ready)
+        val w = enc.window()
+        assertNotNull(w)
+        assertEquals(100, w!!.size)
+        // Last grid frame index 29 => t = 1.16s; x channel last value ~1.16
+        val lastX = w[19]
+        assertEquals(1.16f, lastX, 0.011f)
+        // mag channel matches x since y=z=0
+        assertEquals(lastX, w[3 * 20 + 19], 1e-4f)
+        // gap all zero for 20ms spacing
+        for (i in 40 until 60) assertEquals(0f, w[i], 0f)
+    }
+
+    @Test
+    fun encoderFlagsGaps() {
+        val enc = StreamingWindowEncoder(25.0, 5, 0.15)
+        enc.pushSample(0, 0f, 0f, 0f)
+        enc.pushSample(20, 0f, 0f, 0f)
+        enc.pushSample(20, 0f, 0f, 0f)
+        enc.pushSample(320, 0f, 0f, 0f) // 300ms jump
+        val w = enc.window()
+        assertNotNull(w)
+        val gapOffset = 4 * 5
+        assertEquals(1f, w!![gapOffset + 4], 0f)
+    }
+
+    @Test
+    fun triggerFiresOnceAfterStableFramesAndRearmsOnDefault() {
+        val trig = GestureTriggerEngine(stableFrames = 3, cooldownMs = 900)
+        fun probs(idx: Int): FloatArray = FloatArray(7) { if (it == idx) 0.9f else 0.01f }
+        assertNull(trig.onPrediction(probs(1), classes, 1000, "静止", 0.6f).firedClass)
+        assertNull(trig.onPrediction(probs(1), classes, 1100, "静止", 0.6f).firedClass)
+        assertEquals("顺时针", trig.onPrediction(probs(1), classes, 1200, "静止", 0.6f).firedClass)
+        // Sustained gesture does not retrigger
+        assertNull(trig.onPrediction(probs(1), classes, 1300, "静止", 0.6f).firedClass)
+        // Rearm with default class for 3 frames
+        repeat(3) { trig.onPrediction(probs(0), classes, 2000L + it * 100, "静止", 0.6f) }
+        // Three stable non-default frames; cooldown 1200 -> 2500 is 1300ms, so fires once
+        assertNull(trig.onPrediction(probs(1), classes, 2300, "静止", 0.6f).firedClass)
+        assertNull(trig.onPrediction(probs(1), classes, 2400, "静止", 0.6f).firedClass)
+        assertEquals("顺时针", trig.onPrediction(probs(1), classes, 2500, "静止", 0.6f).firedClass)
+        // Sustained again stays quiet
+        assertNull(trig.onPrediction(probs(1), classes, 2600, "静止", 0.6f).firedClass)
+    }
+
+    @Test
+    fun triggerRespectsThreshold() {
+        val trig = GestureTriggerEngine(stableFrames = 2, cooldownMs = 500)
+        val low = FloatArray(7) { if (it == 3) 0.5f else 1f / 12f }
+        repeat(5) {
+            val d = trig.onPrediction(low, classes, 100L + it * 50, "静止", 0.8f)
+            assertNull(d.firedClass)
+        }
+        assertFalse(GestureTriggerEngine(stableFrames = 2).onPrediction(FloatArray(0), classes, 0, "静止", 0.6f).firedClass != null)
+    }
+}
