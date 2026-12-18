@@ -1,28 +1,34 @@
 # Sensor Forward
 
-小米手环 9 三轴加速度采集与标注工具：手环采集 → 手机接收/转发 → PC 上位机录制并标注。
+小米手环 9 三轴加速度采集、转发、录制、标注与实时动作识别工具。
 
-## 组成
+```
+手环（Vela QuickApp） → 手机（Android） → Wi-Fi UDP/TCP → PC 上位机（Python）
+```
+
+## 功能
+
+- **手环端**：三轴加速度采集，经 `interconnect` 发送到手机。
+- **手机端**：实时查看波形、记录 CSV、通过 UDP/TCP 转发到电脑。
+- **PC 上位机**：接收数据流、实时波形、录制会话、时间轴标注、事件辅助打点、标注导出（CSV/JSON）、实时动作识别显示。
+- **动作识别**：基于因果 TCN 的四分类模型（静止 / 其他 / 顺时针 / 逆时针），25Hz 因果滑窗推理；上位机逐帧显示当前类别与置信度，不保存预测文件。
+
+## 仓库结构
 
 | 目录 | 说明 |
 | --- | --- |
-| `rpk/` | 手环端 Vela QuickApp（加速度采集，经 `interconnect` 发往手机） |
-| `android/` | 手机端 Android App（Jetpack Compose，实时波形、CSV 记录、TCP/UDP 转发） |
-| `host/` | PC 上位机（Python + CustomTkinter：接收、录制、标注、事件辅助、导出），用法见 `host/README.md` |
-| `ml/` | 动作识别模型（PyTorch 因果 TCN 训练/导出/回放），已接入上位机实时显示；说明见 `ml/README.md` |
-| `dist/` | 本地构建产物（不入库，发布包见 GitHub Releases） |
+| `rpk/` | 手环端 Vela QuickApp |
+| `android/` | 手机端 Android App（Jetpack Compose） |
+| `host/` | PC 上位机（Python + CustomTkinter），用法见 [`host/README.md`](host/README.md) |
+| `ml/` | 动作识别模型训练、导出与回放，说明见 [`ml/README.md`](ml/README.md) |
+| `tools/` | 构建辅助脚本与工具 |
+| `build-dist.ps1` | 一键构建 RPK 与 APK |
 
-## 下载安装
+## 下载与运行
 
-- 发布包：[GitHub Releases v1.1.0](https://github.com/zeyov/miband-sensorforward/releases/tag/v1.1.0) 中的 `sensor-forward-release.apk`（v1.1.0 / code 6）与 `sensor-forward-release.rpk`（v1.1.0 / code 6）。
-- 两个包使用同一签名证书（SHA-256 `B6:3A:35:22:D6:06:BC:4E:C4:E0:D6:BD:1C:CC:2C:60:02:04:E5:AB:ED:6B:90:53:D4:E7:B9:07:6F:BA:33:2D`，CN=Sensor Forward）；安装过旧版的请先卸载。
-- 手机端需安装并登录小米运动健康、保持手环连接；上位机启动后会自动检测并申请放行防火墙。
-
-## 使用
-
-1. 手环安装并打开 RPK。
-2. 手机安装 APK：实时页查看三轴波形，控制页启停采样/记录 CSV，转发页填写电脑 IP 和端口（默认 9000）后开启转发。
-3. PC 运行上位机：
+- **发布包**：[GitHub Releases](https://github.com/zeyov/miband-sensorforward/releases) 提供 `sensor-forward-release.apk`（Android）与 `sensor-forward-release.rpk`（手环）。APK 与 RPK 使用同一签名证书（CN=Sensor Forward），升级前请卸载旧版本。
+- **手机端**：安装 APK 并登录小米运动健康、保持手环连接。
+- **PC 上位机**（Python 3.12）：
 
 ```powershell
 python -m venv host\.venv
@@ -30,20 +36,33 @@ host\.venv\Scripts\python.exe -m pip install -r host\requirements.txt
 host\.venv\Scripts\python.exe host\run.py
 ```
 
-上位机选定相同协议（UDP/TCP）和端口后点 `监听` 即可实时监控；监听后的 `录制` 与 `识别` 是并列的两个下游模式（当前互斥）：录制写入会话，停止后自动进入标注页，支持拖拽框选、标签、事件辅助及导出标注（CSV/JSON，样本起始索引 `start_index` + 长度 `length`，未标注区间自动补为「其他」）；识别只在上位机实时显示当前动作与置信度，不保存文件。详见 `host/README.md`。
+1. 手环安装并打开 RPK。
+2. 手机 App 中查看实时波形、启停采样；在转发页填写电脑的局域网 IP 和端口（默认 `9000`）并开启转发。
+3. 上位机选择相同的协议（UDP/TCP）和端口，点击 `监听`。监听后可选择 `录制` 或 `识别`（两者当前互斥）：录制保存会话并进入标注；识别在界面实时显示动作，不保存文件。
+
+更多说明：
+
+- 上位机使用、标注交互、数据格式和防火墙问题排查：[`host/README.md`](host/README.md)
+- 动作识别模型结构、训练与评估：[`ml/README.md`](ml/README.md)
 
 ## 构建
 
-依赖 Node.js、JDK 17+、Android SDK（路径配置在 `android/local.properties`）；`tools/` 中安装 `aiot-toolkit` 与 `create-aiot`。
+依赖 Node.js、JDK 17+、Android SDK（路径配置在 `android/local.properties`）以及 `tools/` 中的 `aiot-toolkit`、`create-aiot`。
 
 ```powershell
-.\build-dist.ps1          # 重建 RPK + APK 并复制到 dist\
+.\build-dist.ps1   # 构建 RPK + APK 并输出到 dist\
 ```
 
 ## 测试
 
 ```powershell
+# 上位机
 host\.venv\Scripts\python.exe -m unittest discover -s host/tests -v
+
+# 动作识别模型（需先按 ml/README.md 创建 ml\.venv-xpu）
 ml\.venv-xpu\Scripts\python.exe -m unittest discover -s ml/tests -t . -v
-cd android; .\gradlew.bat :app:testDebugUnitTest
+
+# Android
+cd android
+.\gradlew.bat :app:testDebugUnitTest
 ```

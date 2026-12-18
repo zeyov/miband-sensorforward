@@ -545,7 +545,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--no-augment", action="store_true", help="关闭训练数据增强")
     parser.add_argument("--results-md", type=Path, default=None,
-                        help="可选：额外输出一份 Markdown 报告到指定位置（如 ml/RESULTS.md）")
+                        help="可选：额外输出一份 Markdown 报告到指定位置")
     return parser.parse_args(argv)
 
 
