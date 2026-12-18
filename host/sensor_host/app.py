@@ -109,6 +109,13 @@ C_PLOT_SPINE = C["plot_spine"]
 
 MAX_VISIBLE_POINTS = 1800
 DARK_TEXT = "#14213A"
+# Darker same-hue variants of the pastel category colors for readable text.
+ACTION_TEXT_COLORS = {
+    "静止": "#DB2777",
+    "其他": "#D97706",
+    "顺时针": "#059669",
+    "逆时针": "#7C3AED",
+}
 # 1 ms guard band so selections never share a boundary sample with an annotation.
 SEL_GAP_S = 0.001
 
@@ -164,10 +171,10 @@ class DonutGauge(tk.Canvas):
             for _ in range(max(1, int(segments)))
         ]
         self._name = self.create_text(
-            size / 2.0, size * 0.42, text="—", font=name_font, fill=C_FAINT,
+            size / 2.0, size * 0.40, text="—", font=name_font, fill=C_FAINT,
         )
         self._conf = self.create_text(
-            size / 2.0, size * 0.61, text="", font=conf_font, fill=C_MUTED,
+            size / 2.0, size * 0.62, text="", font=conf_font, fill=C_MUTED,
         )
 
     def set_state(self, probs: Sequence[float], colors: Sequence[str], name: str,
@@ -187,7 +194,7 @@ class DonutGauge(tk.Canvas):
             else:
                 self.itemconfigure(item, state="hidden")
         self.itemconfigure(self._name, text=name, fill=name_color)
-        self.itemconfigure(self._conf, text=conf, fill=C_MUTED)
+        self.itemconfigure(self._conf, text=conf, fill=name_color)
 
     def center_text(self) -> Tuple[str, str]:
         return self.itemcget(self._name, "text"), self.itemcget(self._conf, "text")
@@ -228,6 +235,10 @@ class HostApp(ctk.CTk):
         else:
             self.action_classes = list(DEFAULT_ACTION_CLASSES)
             self.action_colors = dict(DEFAULT_ACTION_COLORS)
+        self.action_text_colors = {
+            name: ACTION_TEXT_COLORS.get(name, self.action_colors.get(name, C_TEXT))
+            for name in self.action_classes
+        }
 
         ui_scale = self._get_ui_scale()
         self.ui_scale = ui_scale
@@ -244,9 +255,10 @@ class HostApp(ctk.CTk):
         self.f_mono = ctk.CTkFont(family="Consolas", size=11)
         self.f_mono_big = ctk.CTkFont(family="Consolas", size=19, weight="bold")
         self.f_mono_mid = ctk.CTkFont(family="Consolas", size=14, weight="bold")
-        self.f_donut_name = ctk.CTkFont(family=FONT_UI, size=15, weight="bold")
-        self.f_donut_conf = ctk.CTkFont(family="Consolas", size=12, weight="bold")
+        self.f_donut_name = ctk.CTkFont(family=FONT_UI, size=18, weight="bold")
+        self.f_donut_conf = ctk.CTkFont(family="Consolas", size=14, weight="bold")
         self.f_ring = ctk.CTkFont(family="Consolas", size=10, weight="bold")
+        self.f_legend = ctk.CTkFont(family=FONT_UI, size=11, weight="bold")
 
         # ---- core state ----
         SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
@@ -591,24 +603,25 @@ class HostApp(ctk.CTk):
         self.action_legend: dict = {}
         for name in self.action_classes:
             color = self.action_colors.get(name, C_MUTED)
+            text_color = self.action_text_colors.get(name, C_SECONDARY_TEXT)
             row = ctk.CTkFrame(list_frame, fg_color="transparent")
             row.pack(fill="x", pady=2)
             ctk.CTkLabel(
                 row, text="●", font=self.f_tiny, text_color=color, width=12, anchor="w",
             ).pack(side="left")
             ctk.CTkLabel(
-                row, text=name, font=self.f_small, text_color=C_SECONDARY_TEXT,
+                row, text=name, font=self.f_legend, text_color=text_color,
                 width=56, anchor="w",
             ).pack(side="left", padx=(2, 0))
             pct = ctk.CTkLabel(
-                row, text="0%", font=self.f_ring, text_color=C_TEXT, width=36, anchor="e",
+                row, text="0%", font=self.f_ring, text_color=text_color, width=36, anchor="e",
             )
             pct.pack(side="right")
             self.action_legend[name] = {"pct": pct, "color": color}
 
         # Right: one multi-segment ring, centered current action + confidence
         ring_px = max(94, int(round(116 * self.ui_scale)))
-        ring_w = max(8, int(round(11 * self.ui_scale)))
+        ring_w = max(6, int(round(8 * self.ui_scale)))
         self.donut = DonutGauge(
             ring_area, size=ring_px, ring_width=ring_w, bg=C_PANEL_ALT, track=C_PILL,
             name_font=self.f_donut_name, conf_font=self.f_donut_conf,
@@ -1172,8 +1185,9 @@ class HostApp(ctk.CTk):
             label_idx = int(pred.label_index) if 0 <= int(pred.label_index) < n else 0
             if total > 0 and n:
                 label_idx = int(max(range(n), key=lambda i: probs[i]))
+            text_color = self.action_text_colors.get(pred.label, C_TEXT)
             self.donut.set_state(
-                probs, colors, pred.label, C_TEXT, f"{pct_ints[label_idx]}%", True,
+                probs, colors, pred.label, text_color, f"{pct_ints[label_idx]}%", True,
             )
             for i, name in enumerate(self.action_classes):
                 entry = self.action_legend.get(name)
