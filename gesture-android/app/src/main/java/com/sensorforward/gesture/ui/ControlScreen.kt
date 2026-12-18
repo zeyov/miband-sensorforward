@@ -96,7 +96,6 @@ fun ControlScreen(
         ScreenHeader(
             title = "手势控制",
             subtitle = when {
-                !state.serviceRunning -> "未启动"
                 state.bandReady -> state.deviceName.ifBlank { "手环已连接" }
                 else -> state.bandStatus
             },
@@ -106,12 +105,12 @@ fun ControlScreen(
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
                     Text(
-                        if (state.serviceRunning) "识别中" else "待机",
+                        if (state.gestureActive) "识别中" else "待机",
                         style = MaterialTheme.typography.titleLarge,
                     )
                     Spacer(Modifier.height(4.dp))
                     Text(
-                        if (state.serviceRunning) "保持手环 RPK 在前台" else "启动后保持手环 RPK 在前台",
+                        if (state.gestureActive) "保持手环 RPK 在前台" else "启动后保持手环 RPK 在前台",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -146,11 +145,11 @@ fun ControlScreen(
             }
             Spacer(Modifier.height(16.dp))
             MonochromeButton(
-                text = if (state.serviceRunning) "停止" else "启动",
-                onClick = if (state.serviceRunning) onStop else onStart,
+                text = if (state.gestureActive) "停止" else "启动",
+                onClick = if (state.gestureActive) onStop else onStart,
                 modifier = Modifier.fillMaxWidth(),
-                inverted = state.serviceRunning,
-                leadingIcon = if (state.serviceRunning) Icons.Rounded.Stop else Icons.Rounded.PlayArrow,
+                inverted = state.gestureActive,
+                leadingIcon = if (state.gestureActive) Icons.Rounded.Stop else Icons.Rounded.PlayArrow,
             )
         }
 

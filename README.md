@@ -19,7 +19,7 @@
 | --- | --- |
 | `rpk/` | 手环端 Vela QuickApp |
 | `android/` | 手机端 Android App（Jetpack Compose） |
-| `gesture-android/` | 独立的手势控制 Android App：板端实时识别手势并执行手机操作，说明见 [`gesture-android/README.md`](gesture-android/README.md) |
+| `gesture-android/` | 手势控制 + 传感转发合并版 Android App（同旧版包名/签名），说明见 [`gesture-android/README.md`](gesture-android/README.md) |
 | `host/` | PC 上位机（Python + CustomTkinter），用法见 [`host/README.md`](host/README.md) |
 | `ml/` | 动作识别模型训练、导出与回放，说明见 [`ml/README.md`](ml/README.md) |
 | `tools/` | 构建辅助脚本与工具 |
@@ -28,7 +28,7 @@
 ## 下载与运行
 
 - **发布包**：[GitHub Releases](https://github.com/zeyov/miband-sensorforward/releases) 提供 `sensor-forward-release.apk`（Android）与 `sensor-forward-release.rpk`（手环）。APK 与 RPK 使用同一签名证书（CN=Sensor Forward），升级前请卸载旧版本。
-- **手势控制 APK**：[v2.0.0 发布页](https://github.com/zeyov/miband-sensorforward/releases/tag/v2.0.0) 提供 `gesture-release.apk`（独立手势控制 App，与旧版同包名同签名，可直接覆盖安装，RPK 无需修改）。
+- **手势控制 · 传感转发合并版 APK**：[v2.0.0 发布页](https://github.com/zeyov/miband-sensorforward/releases/tag/v2.0.0) 提供 `gesture-release.apk`。它与旧版转发 App 同包名同签名（`com.sensorforward.bridge`），直接覆盖升级即可：保留旧版实时波形、CSV 录制、UDP/TCP 转发与配置，同时新增手势识别与手机操作；手环 RPK 无需修改。
 - **手机端**：安装 APK 并登录小米运动健康、保持手环连接。
 - **PC 上位机**（Python 3.12）：
 

@@ -177,7 +177,7 @@ fun ModelScreen(state: GestureUiState) {
                     text = if (busy) "校验中…" else "导入",
                     onClick = { picker.launch(arrayOf("*/*")) },
                     modifier = Modifier.weight(1f),
-                    enabled = !busy && !state.serviceRunning,
+                    enabled = !busy && !state.gestureActive,
                     leadingIcon = Icons.Rounded.FileOpen,
                 )
                 MonochromeButton(
@@ -189,14 +189,14 @@ fun ModelScreen(state: GestureUiState) {
                         notice = "已切换内置模型"
                     },
                     modifier = Modifier.weight(1f),
-                    enabled = !busy && !state.serviceRunning && (state.modelSource == AppPrefs.SOURCE_CUSTOM || hasCustom),
+                    enabled = !busy && !state.gestureActive && (state.modelSource == AppPrefs.SOURCE_CUSTOM || hasCustom),
                     inverted = true,
                     leadingIcon = Icons.Rounded.Refresh,
                 )
             }
-            if (state.serviceRunning) {
+            if (state.gestureActive) {
                 Spacer(Modifier.height(8.dp))
-                Text("运行中不可更换", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text("识别中不可更换", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             if (notice.isNotBlank()) {
                 Spacer(Modifier.height(8.dp))

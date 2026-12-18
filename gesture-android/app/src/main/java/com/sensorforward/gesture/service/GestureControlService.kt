@@ -14,12 +14,11 @@ import android.os.SystemClock
 import android.widget.Toast
 import androidx.core.content.ContextCompat
 import com.sensorforward.gesture.AppPrefs
+import com.sensorforward.gesture.AppSigning
 import com.sensorforward.gesture.GestureRepository
+import com.sensorforward.gesture.GestureUiState
 import com.sensorforward.gesture.actions.PhoneAction
 import com.sensorforward.gesture.actions.PhoneActions
-import com.sensorforward.gesture.band.AccelSample
-import com.sensorforward.gesture.band.BandMessage
-import com.sensorforward.gesture.band.BandProtocol
 import com.sensorforward.gesture.band.WearableBandController
 import com.sensorforward.gesture.model.GestureEngine
 import com.sensorforward.gesture.model.GestureModelConfig
@@ -27,38 +26,113 @@ import com.sensorforward.gesture.model.GestureTriggerEngine
 import com.sensorforward.gesture.model.StreamingWindowEncoder
 import com.sensorforward.gesture.notification.NotificationHelper
 import com.sensorforward.gesture.overlay.OverlayCapsule
+import com.sensorforward.gesture.sensor.CsvRecorder
+import com.sensorforward.gesture.sensor.NetworkForwarder
+import com.sensorforward.gesture.sensor.Protocol
+import com.sensorforward.gesture.sensor.SignalProcessor
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.ArrayDeque
+import java.util.Date
+import java.util.Locale
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.roundToInt
+import kotlin.math.sqrt
 
 /**
- * Foreground service that keeps the watch link alive, runs LiteRT inference
- * on the incoming 50 Hz stream, triggers mapped phone actions and drives both
- * the ongoing notification capsule and the optional floating capsule overlay.
+ * Single foreground service for the merged app:
+ *  - keeps the Xiaomi watch link alive (existing RPK protocol, unchanged),
+ *  - decodes sensor frames for live waveform / metrics, CSV recording and TCP/UDP forwarding,
+ *  - optionally arms on-device gesture recognition and executes mapped phone actions.
+ *
+ * Opening the app starts the service in "connected" mode (watch link + relay); arming
+ * gesture control requests a 20 ms stream from the RPK just like before.
  */
 class GestureControlService : Service(), WearableBandController.Callback {
     companion object {
-        const val ACTION_START = "com.sensorforward.gesture.action.START"
+        const val ACTION_CONNECT = "com.sensorforward.gesture.action.CONNECT"
+        const val ACTION_ARM = "com.sensorforward.gesture.action.ARM"
+        const val ACTION_DISARM = "com.sensorforward.gesture.action.DISARM"
         const val ACTION_STOP = "com.sensorforward.gesture.action.STOP"
         const val ACTION_RELOAD = "com.sensorforward.gesture.action.RELOAD_MODEL"
+        const val ACTION_SEND_START = "com.sensorforward.gesture.action.SEND_START"
+        const val ACTION_SEND_STOP = "com.sensorforward.gesture.action.SEND_STOP"
+        const val ACTION_SEND_PING = "com.sensorforward.gesture.action.SEND_PING"
+        const val ACTION_SEND_RATE = "com.sensorforward.gesture.action.SEND_RATE"
+        const val ACTION_TOGGLE_RECORD = "com.sensorforward.gesture.action.TOGGLE_RECORD"
+        const val ACTION_TOGGLE_FORWARD = "com.sensorforward.gesture.action.TOGGLE_FORWARD"
+        const val ACTION_CLEAR_SESSION = "com.sensorforward.gesture.action.CLEAR_SESSION"
+        const val ACTION_RECONNECT = "com.sensorforward.gesture.action.RECONNECT"
+        const val EXTRA_RATE = "rate"
         private const val WATCH_INTERVAL_MS = 20
+        val RATE_OPTIONS = listOf(20, 60, 200)
 
-        fun start(context: Context) {
-            AppPrefs.setServiceEnabled(context, true)
-            val intent = Intent(context, GestureControlService::class.java).setAction(ACTION_START)
-            ContextCompat.startForegroundService(context, intent)
+        private fun intent(context: Context, action: String) =
+            Intent(context, GestureControlService::class.java).setAction(action)
+
+        fun connect(context: Context) {
+            try {
+                ContextCompat.startForegroundService(context, intent(context, ACTION_CONNECT))
+            } catch (_: Exception) {}
         }
 
-        fun stop(context: Context) {
+        fun arm(context: Context) {
+            AppPrefs.setServiceEnabled(context, true)
+            try {
+                ContextCompat.startForegroundService(context, intent(context, ACTION_ARM))
+            } catch (_: Exception) {}
+        }
+
+        fun disarm(context: Context) {
             AppPrefs.setServiceEnabled(context, false)
-            context.stopService(Intent(context, GestureControlService::class.java))
+            try { context.startService(intent(context, ACTION_DISARM)) } catch (_: Exception) {}
         }
 
         fun reloadModel(context: Context) {
-            if (!AppPrefs.isServiceEnabled(context)) return
-            val intent = Intent(context, GestureControlService::class.java).setAction(ACTION_RELOAD)
-            try { context.startService(intent) } catch (_: Exception) {}
+            if (!GestureRepository.state.value.serviceRunning && !AppPrefs.isServiceEnabled(context)) return
+            try { context.startService(intent(context, ACTION_RELOAD)) } catch (_: Exception) {}
+        }
+
+        fun sendStart(context: Context) { try { context.startService(intent(context, ACTION_SEND_START)) } catch (_: Exception) {} }
+        fun sendStop(context: Context) { try { context.startService(intent(context, ACTION_SEND_STOP)) } catch (_: Exception) {} }
+        fun sendPing(context: Context) { try { context.startService(intent(context, ACTION_SEND_PING)) } catch (_: Exception) {} }
+        fun sendRate(context: Context, ms: Int) {
+            try { context.startService(intent(context, ACTION_SEND_RATE).putExtra(EXTRA_RATE, ms)) } catch (_: Exception) {}
+        }
+        fun toggleRecording(context: Context) { try { context.startService(intent(context, ACTION_TOGGLE_RECORD)) } catch (_: Exception) {} }
+        fun toggleForwarding(context: Context) { try { context.startService(intent(context, ACTION_TOGGLE_FORWARD)) } catch (_: Exception) {} }
+        fun clearSession(context: Context) { try { context.startService(intent(context, ACTION_CLEAR_SESSION)) } catch (_: Exception) {} }
+        fun reconnect(context: Context) { try { context.startService(intent(context, ACTION_RECONNECT)) } catch (_: Exception) {} }
+
+        fun updateForwardHost(context: Context, value: String) {
+            if (GestureRepository.state.value.forwardEnabled) return
+            AppPrefs.setForwardHost(context, value)
+            GestureRepository.update { it.copy(forwardHost = value) }
+        }
+
+        fun updateForwardPort(context: Context, value: String) {
+            if (GestureRepository.state.value.forwardEnabled) return
+            val digits = value.filter { it.isDigit() }.take(5)
+            AppPrefs.setForwardPort(context, digits)
+            GestureRepository.update { it.copy(forwardPort = digits) }
+        }
+
+        fun updateForwardTransport(context: Context, transport: String) {
+            if (GestureRepository.state.value.forwardEnabled) return
+            val t = if (transport == "TCP") "TCP" else "UDP"
+            AppPrefs.setForwardTransport(context, t)
+            GestureRepository.update { it.copy(forwardTransport = t) }
+        }
+
+        fun latestCsvFile(context: Context): File? {
+            val dir = File(context.getExternalFilesDir(null), "sessions")
+            return dir.listFiles { f -> f.isFile && f.name.endsWith(".csv") }?.maxByOrNull { it.lastModified() }
+        }
+
+        fun clearLogs(context: Context) {
+            GestureRepository.update { it.copy(logs = emptyList()) }
         }
     }
 
@@ -68,15 +142,33 @@ class GestureControlService : Service(), WearableBandController.Callback {
     private var encoder: StreamingWindowEncoder? = null
     private var overlay: OverlayCapsule? = null
     private val trigger = GestureTriggerEngine(stableFrames = 3, cooldownMs = 900L)
-    private var ioExecutor: ExecutorService = Executors.newSingleThreadExecutor()
-    private var inferenceExecutor: ExecutorService = Executors.newSingleThreadExecutor()
+    private val ioExecutor = Executors.newSingleThreadExecutor()
+    private val inferenceExecutor = Executors.newSingleThreadExecutor()
     private val inferenceBusy = AtomicBoolean(false)
     private var wakeLock: PowerManager.WakeLock? = null
+
+    // Sensor pipeline (ported from Sensor Forward v1.1.0).
+    private val processor = SignalProcessor()
+    private val recorder = CsvRecorder()
+    private val forwarder = NetworkForwarder()
+    private val sampleTimes = ArrayDeque<Long>()
+    private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.US)
+    private var lastSeq = -1L
+    private var lostFrames = 0L
+    private var lastIntervalMs = 60
+    private var ignoredPayloads = 0
+    private var lastFrameAt = 0L
+    private var lastPingAt = 0L
+    private var lastPongLogAt = 0L
+    private var lastCsvFile: File? = null
+    private var forwardingActive = false
 
     @Volatile private var active = false
     @Volatile private var modelReady = false
     @Volatile private var bandReady = false
     @Volatile private var bandStreamingConfigured = false
+    @Volatile private var gestureActive = false
+    @Volatile private var gestureOwnsSampling = false
     private var modelConfig: GestureModelConfig? = null
     private var smoothProbs: FloatArray? = null
     private var lastActionText = ""
@@ -85,6 +177,14 @@ class GestureControlService : Service(), WearableBandController.Callback {
     private var lastNotifUpdate = 0L
     private var lastNotifTitle = ""
     private var lastNotifSubtitle = ""
+
+    private val ticker = object : Runnable {
+        override fun run() {
+            if (!active) return
+            tick()
+            mainHandler.postDelayed(this, 200L)
+        }
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -98,27 +198,79 @@ class GestureControlService : Service(), WearableBandController.Callback {
             acquire()
         }
         overlay = OverlayCapsule(applicationContext)
-        GestureRepository.update { it.copy(serviceRunning = true) }
+        val app = applicationContext
+        GestureRepository.update {
+            it.copy(
+                serviceRunning = true,
+                forwardHost = AppPrefs.getForwardHost(app),
+                forwardPort = AppPrefs.getForwardPort(app),
+                forwardTransport = AppPrefs.getForwardTransport(app),
+                apkCertShort = AppSigning.shortFingerprint(app),
+            )
+        }
+        val versionName = runCatching {
+            app.packageManager.getPackageInfo(app.packageName, 0).versionName
+        }.getOrNull() ?: ""
+        log("传感器中继 v$versionName · 本机签名 ${AppSigning.shortFingerprint(app)}…")
+        mainHandler.postDelayed(ticker, 200L)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) {
+        val action = intent?.action
+        if (action == ACTION_STOP) {
             AppPrefs.setServiceEnabled(this, false)
             stopEverything()
             stopSelf()
             return START_NOT_STICKY
         }
-        AppPrefs.setServiceEnabled(this, true)
+        ensureForeground(if (GestureRepository.state.value.bandReady) "监听中" else "正在连接…")
         active = true
-        ensureForeground("正在启动…")
         GestureRepository.update { it.copy(serviceRunning = true) }
-        if (!modelReady) {
-            startPipeline()
-        } else {
-            configureBandStreaming()
-        }
-        if (intent?.action == ACTION_RELOAD) {
-            reloadModelAsync()
+        ensurePipeline()
+
+        when (action) {
+            null, ACTION_CONNECT -> {
+                val want = AppPrefs.isServiceEnabled(this)
+                if (want && !gestureActive) {
+                    gestureActive = true
+                    resetGestureStreaming()
+                    GestureRepository.update { it.copy(gestureActive = true) }
+                    if (modelReady && bandReady) configureBandStreaming()
+                } else if (!want && gestureActive) {
+                    disarmGesture()
+                }
+            }
+            ACTION_ARM -> {
+                AppPrefs.setServiceEnabled(this, true)
+                if (!gestureActive) resetGestureStreaming()
+                gestureActive = true
+                GestureRepository.update { it.copy(gestureActive = true, message = "") }
+                if (modelReady && bandReady) configureBandStreaming()
+            }
+            ACTION_DISARM -> {
+                AppPrefs.setServiceEnabled(this, false)
+                disarmGesture()
+            }
+            ACTION_RELOAD -> reloadModelAsync()
+            ACTION_SEND_START -> {
+                gestureOwnsSampling = false
+                band?.send(Protocol.command("start"))
+            }
+            ACTION_SEND_STOP -> {
+                gestureOwnsSampling = false
+                band?.send(Protocol.command("stop"))
+            }
+            ACTION_SEND_PING -> band?.send(Protocol.command("ping"))
+            ACTION_SEND_RATE -> {
+                val rate = intent.getIntExtra(EXTRA_RATE, 60)
+                gestureOwnsSampling = false
+                encoder?.reset(); trigger.reset(); smoothProbs = null
+                band?.send(Protocol.command("rate", rate))
+            }
+            ACTION_TOGGLE_RECORD -> toggleRecording()
+            ACTION_TOGGLE_FORWARD -> toggleForwarding()
+            ACTION_CLEAR_SESSION -> clearSession()
+            ACTION_RECONNECT -> reconnect()
         }
         return START_STICKY
     }
@@ -139,36 +291,37 @@ class GestureControlService : Service(), WearableBandController.Callback {
         }
     }
 
-    private fun startPipeline() {
+    private fun ensurePipeline() {
         if (!active) return
         if (band == null) {
             val controller = WearableBandController(applicationContext, this)
             band = controller
             GestureRepository.update { it.copy(bandStatus = "搜索手环", bandReady = false) }
-            try { controller.connect() } catch (t: Throwable) {
+            try {
+                controller.connect()
+            } catch (t: Throwable) {
                 GestureRepository.update { it.copy(bandStatus = "连接失败", message = t.message ?: "无法连接手环") }
             }
         }
-        if (engine == null) engine = GestureEngine(applicationContext)
-        loadModelAsync(useCustom = AppPrefs.getModelSource(this) == AppPrefs.SOURCE_CUSTOM)
+        if (engine == null) {
+            engine = GestureEngine(applicationContext)
+            loadModelAsync(useCustom = AppPrefs.getModelSource(this) == AppPrefs.SOURCE_CUSTOM)
+        }
     }
 
     private fun reloadModelAsync() {
         if (!active) return
         modelReady = false
         bandStreamingConfigured = false
-        encoder?.reset()
-        trigger.reset()
-        smoothProbs = null
-        actionHoldUntil = 0
-        inferenceBusy.set(false)
-        GestureRepository.update { it.copy(modelReady = false, backend = "加载中…", probabilities = emptyList(), topLabel = "待机", topConfidence = 0f) }
+        resetGestureStreaming()
+        GestureRepository.update {
+            it.copy(modelReady = false, backend = "加载中…", probabilities = emptyList(), topLabel = "待机", topConfidence = 0f)
+        }
         loadModelAsync(useCustom = AppPrefs.getModelSource(this) == AppPrefs.SOURCE_CUSTOM)
     }
 
     private fun loadModelAsync(useCustom: Boolean) {
-        val exec = ioExecutor
-        exec.execute {
+        ioExecutor.execute {
             val eng = engine ?: return@execute
             var tryCustom = useCustom
             var outcome: GestureEngine.LoadOutcome? = null
@@ -178,7 +331,6 @@ class GestureControlService : Service(), WearableBandController.Callback {
                 outcome = eng.load(tryCustom)
             } catch (t: Throwable) {
                 if (tryCustom) {
-                    // Broken custom model: transparently fall back to the bundled model.
                     try {
                         outcome = eng.load(false)
                         tryCustom = false
@@ -198,7 +350,7 @@ class GestureControlService : Service(), WearableBandController.Callback {
                     GestureRepository.update {
                         it.copy(modelReady = false, backend = "不可用", message = "模型加载失败：${error ?: "未知错误"}")
                     }
-                    updateNotificationNow("模型加载失败", "请检查模型文件或在「模型」页恢复内置模型")
+                    updateNotificationNow("模型加载失败", "请检查模型文件或在模型页恢复内置模型")
                     return@post
                 }
                 val cfg = eng.config
@@ -226,107 +378,433 @@ class GestureControlService : Service(), WearableBandController.Callback {
                         topLabel = "待机", topConfidence = 0f, lastAction = "",
                     )
                 }
-                configureBandStreaming()
-                updateVisuals(label = null, confidence = 0f, force = true)
+                if (gestureActive && bandReady) configureBandStreaming()
+                if (gestureActive) updateVisuals(label = null, confidence = 0f, force = true)
             }
         }
     }
 
     private fun configureBandStreaming() {
-        if (!active || !modelReady || !bandReady || bandStreamingConfigured) return
+        if (!active || !gestureActive || !modelReady || !bandReady || bandStreamingConfigured) return
         val controller = band ?: return
         bandStreamingConfigured = true
+        gestureOwnsSampling = true
         encoder?.reset()
         trigger.reset()
         smoothProbs = null
         // Request 50 Hz from the unmodified RPK (rate 20 ms), then start sampling.
-        controller.send(BandProtocol.command("rate", WATCH_INTERVAL_MS))
+        controller.send(Protocol.command("rate", WATCH_INTERVAL_MS))
         mainHandler.postDelayed({
-            if (active && bandReady && modelReady && controller.isReady()) {
-                controller.send(BandProtocol.command("start"))
+            if (active && gestureActive && bandReady && modelReady && controller.isReady()) {
+                controller.send(Protocol.command("start"))
+                GestureRepository.update { it.copy(watchRunning = true, watchIntervalMs = WATCH_INTERVAL_MS) }
                 updateNotificationNow("手势待机", "监听中 · 等待手势")
             }
         }, 200L)
     }
 
-    // ---------------- WearableBandController.Callback ----------------
+    private fun resetGestureStreaming() {
+        bandStreamingConfigured = false
+        encoder?.reset()
+        trigger.reset()
+        smoothProbs = null
+        inferenceBusy.set(false)
+        actionHoldUntil = 0
+    }
+
+    private fun disarmGesture() {
+        val owns = gestureOwnsSampling
+        gestureOwnsSampling = false
+        gestureActive = false
+        if (owns) {
+            runCatching { band?.sendQuiet(Protocol.command("stop")) }
+        }
+        resetGestureStreaming()
+        runCatching { overlay?.hide() }
+        lastActionText = ""
+        GestureRepository.update {
+            it.copy(
+                gestureActive = false,
+                probabilities = emptyList(), topLabel = "待机", topConfidence = 0f,
+                lastAction = "", overlayActive = false,
+            )
+        }
+        updateIdleNotification(force = true)
+    }
+
+    // ---------------- Wearable callbacks ----------------
 
     override fun onStatus(text: String, ready: Boolean) {
         bandReady = ready
-        GestureRepository.update { it.copy(bandStatus = text, bandReady = ready) }
+        GestureRepository.update { it.copy(bandStatus = text, bandReady = ready, listening = ready, statusReady = ready) }
         if (ready) {
-            configureBandStreaming()
+            if (gestureActive && modelReady) configureBandStreaming()
         } else {
-            bandStreamingConfigured = false
-            encoder?.reset()
-            trigger.reset()
-            smoothProbs = null
-            actionHoldUntil = 0
-            inferenceBusy.set(false)
+            resetGestureStreaming()
             GestureRepository.update {
-                it.copy(probabilities = emptyList(), topLabel = "待机", topConfidence = 0f, lastAction = "")
+                it.copy(probabilities = emptyList(), topLabel = "待机", topConfidence = 0f, lastAction = "", watchRunning = false)
             }
-            updateVisuals(label = null, confidence = 0f, force = true)
+            if (gestureActive) updateVisuals(label = null, confidence = 0f, force = true)
         }
     }
 
     override fun onNode(id: String, name: String, wearAppInstalled: Boolean) {
+        if (!wearAppInstalled) log("手机端未安装/未打开对应应用，包名需一致：$id")
         GestureRepository.update {
-            it.copy(deviceName = name.ifBlank { id }, wearAppInstalled = wearAppInstalled)
+            it.copy(
+                nodeId = id,
+                nodeName = name,
+                deviceName = name.ifBlank { id },
+                wearAppInstalled = wearAppInstalled,
+            )
         }
     }
 
-    override fun onLog(line: String) = Unit
+    override fun onLog(line: String) {
+        if (line.isNotBlank()) log(line)
+    }
 
     override fun onPayload(bytes: ByteArray) {
-        when (val msg = BandProtocol.parse(bytes)) {
-            is BandMessage.Accel -> handleSamples(msg.samples)
-            is BandMessage.Hello -> {
-                val summary = msg.device.summary()
-                if (summary.isNotBlank() && summary != "未知设备") {
-                    GestureRepository.update { it.copy(deviceName = summary) }
-                }
-            }
-            is BandMessage.Event -> {
-                if (msg.event == "error") {
-                    GestureRepository.update { it.copy(message = "手环采样异常") }
-                }
-            }
-            is BandMessage.Pong -> Unit
-            else -> Unit
+        if (!active) return
+        val size = bytes.size
+        val preview = Protocol.preview(bytes, 56)
+        GestureRepository.update {
+            it.copy(payloadCount = it.payloadCount + 1, lastPayloadSize = size, listening = bandReady)
+        }
+        val payloadCount = GestureRepository.state.value.payloadCount
+        if (payloadCount <= 3) log("← 收到 $size B: $preview")
+        val msg = Protocol.parse(bytes)
+        if (msg == null) {
+            ignoredPayloads++
+            if (ignoredPayloads <= 3 || ignoredPayloads % 20 == 0) log("无法解析 $size B（原样: $preview）")
+            return
+        }
+        when (msg.type) {
+            Protocol.TYPE_ACCEL -> handleFrame(msg)
+            Protocol.TYPE_HELLO -> handleHello(msg)
+            Protocol.TYPE_EVENT -> handleEvent(msg)
+            Protocol.TYPE_PONG -> handlePong(msg)
+            Protocol.TYPE_DBG -> Unit
+            else -> log("未知类型 ${msg.type}: $preview")
         }
     }
 
-    private fun handleSamples(samples: List<AccelSample>) {
-        if (!active || !modelReady || samples.isEmpty()) return
-        val enc = encoder ?: return
-        var emitted = 0
-        for (s in samples) emitted += enc.pushSample(s.timeMs, s.x, s.y, s.z)
-        if (emitted <= 0) return
-        val window = enc.window() ?: return
-        if (!inferenceBusy.compareAndSet(false, true)) return
-        try {
-            inferenceExecutor.execute {
-                try {
-                    val classification = engine?.classify(window)
-                    mainHandler.post {
-                        inferenceBusy.set(false)
-                        if (active && classification != null) onProbabilities(classification)
-                    }
-                } catch (t: Throwable) {
-                    inferenceBusy.set(false)
-                    mainHandler.post {
-                        if (active) GestureRepository.update { it.copy(message = "推理错误：${t.message ?: t.javaClass.simpleName}") }
-                    }
+    private fun handleHello(msg: Protocol.Message) {
+        val devText = if (msg.device.summary() == "未知设备") "" else "，设备 ${msg.device.summary()}"
+        log("手表握手: 协议 v${msg.version}，采样间隔 ${msg.intervalMs}ms$devText")
+        if (msg.intervalMs > 0) {
+            lastIntervalMs = msg.intervalMs
+            processor.setNominalPeriod(msg.intervalMs)
+        }
+        GestureRepository.update {
+            it.copy(
+                watchIntervalMs = if (msg.intervalMs > 0) msg.intervalMs else it.watchIntervalMs,
+                deviceBrand = msg.device.brand,
+                deviceModel = msg.device.model,
+                deviceOs = msg.device.osVersion,
+                devicePlatform = msg.device.platformVersion,
+                deviceType = msg.device.deviceType,
+            )
+        }
+    }
+
+    private fun handleEvent(msg: Protocol.Message) {
+        val suffix = if (msg.intervalMs > 0) " (${msg.intervalMs}ms)" else ""
+        log("手表事件: ${msg.event}$suffix")
+        if (msg.intervalMs > 0) {
+            lastIntervalMs = msg.intervalMs
+            processor.setNominalPeriod(msg.intervalMs)
+        }
+        when (msg.event) {
+            "start" -> {
+                encoder?.reset(); trigger.reset(); smoothProbs = null
+                GestureRepository.update {
+                    it.copy(
+                        watchRunning = true, linkStale = false,
+                        watchIntervalMs = if (msg.intervalMs > 0) msg.intervalMs else it.watchIntervalMs,
+                    )
                 }
             }
-        } catch (_: Exception) {
-            inferenceBusy.set(false)
+            "stop" -> {
+                encoder?.reset(); trigger.reset(); smoothProbs = null
+                GestureRepository.update {
+                    it.copy(
+                        watchRunning = false,
+                        watchIntervalMs = if (msg.intervalMs > 0) msg.intervalMs else it.watchIntervalMs,
+                    )
+                }
+            }
+            "error" -> log("手表上报错误事件，请查看手表端提示")
+            else -> if (msg.intervalMs > 0) GestureRepository.update { it.copy(watchIntervalMs = msg.intervalMs) }
         }
+    }
+
+    private fun handlePong(msg: Protocol.Message) {
+        val now = System.currentTimeMillis()
+        if (msg.intervalMs > 0) {
+            lastIntervalMs = msg.intervalMs
+            processor.setNominalPeriod(msg.intervalMs)
+            GestureRepository.update { it.copy(watchIntervalMs = msg.intervalMs) }
+        }
+        if (now - lastPongLogAt > 30000L) {
+            lastPongLogAt = now
+            log("pong ← 手表在线，已发 ${msg.sent} 帧 / 失败 ${msg.failed}")
+        }
+    }
+
+    private fun handleFrame(msg: Protocol.Message) {
+        val n = msg.samples.size
+        if (n == 0) return
+        val period = if (msg.samplePeriodMs > 0) msg.samplePeriodMs else lastIntervalMs
+        if (msg.samplePeriodMs > 0 && msg.samplePeriodMs != lastIntervalMs) {
+            lastIntervalMs = msg.samplePeriodMs
+        }
+        processor.setNominalPeriod(period)
+        processor.onFrame(n)
+        val offsets = msg.sampleOffsets
+        val times = LongArray(n)
+        if (offsets != null && offsets.size >= n) {
+            for (i in 0 until n) times[i] = msg.ts + offsets[i]
+        } else {
+            // Legacy frame without per-sample offsets: ts is the last sample time.
+            for (i in 0 until n) times[i] = msg.ts - (n - 1 - i).toLong() * period
+        }
+        val activity = processor.classify()
+        val recording = recorder.isRecording
+        val forwarding = forwardingActive
+        val chunk = if (forwarding) StringBuilder() else null
+        val enc = if (gestureActive && modelReady) encoder else null
+        var emitted = 0
+        var lx = 0.0
+        var ly = 0.0
+        var lz = 0.0
+        for (i in 0 until n) {
+            val x = msg.samples[i][0]
+            val y = msg.samples[i][1]
+            val z = msg.samples[i][2]
+            val t = times[i]
+            processor.addSample(x, y, z, t)
+            sampleTimes.addLast(t)
+            GestureRepository.wave.push(x.toFloat(), y.toFloat(), z.toFloat())
+            if (enc != null) {
+                emitted += enc.pushSample(t, x.toFloat(), y.toFloat(), z.toFloat())
+            }
+            if (recording || forwarding) {
+                val mag = sqrt(x * x + y * y + z * z)
+                val line = CsvRecorder.formatRow(
+                    t, msg.seq, x, y, z, mag,
+                    processor.linX(), processor.linY(), processor.linZ(),
+                    processor.steps(), activity,
+                )
+                if (recording) recorder.writeLine(line)
+                if (chunk != null) chunk.append(line).append('\n')
+            }
+            lx = x; ly = y; lz = z
+        }
+        if (chunk != null && chunk.isNotEmpty()) forwarder.sendChunk(chunk.toString())
+        if (lastSeq >= 0 && msg.seq > lastSeq + 1) {
+            val lost = msg.seq - lastSeq - 1
+            lostFrames += lost
+            log("检测到帧序号缺口: $lastSeq → ${msg.seq}（丢 $lost 帧）")
+        }
+        if (msg.seq >= lastSeq) lastSeq = msg.seq
+        lastFrameAt = System.currentTimeMillis()
+        val now = lastFrameAt
+        val mag = sqrt(lx * lx + ly * ly + lz * lz)
+        GestureRepository.update {
+            it.copy(
+                lastSeq = lastSeq,
+                lostFrames = lostFrames,
+                lastSampleX = lx, lastSampleY = ly, lastSampleZ = lz,
+                magnitude = mag,
+                lastFrameAt = now,
+                frames = processor.frames(),
+                activity = activity,
+                steps = processor.steps(),
+                sampleCount = processor.samples(),
+                gaps = processor.gaps(),
+                rms = processor.rms(), peak = processor.peak(),
+                pitch = processor.pitchDeg(), roll = processor.rollDeg(),
+                watchIntervalMs = if (msg.samplePeriodMs > 0) msg.samplePeriodMs else it.watchIntervalMs,
+                linkStale = false,
+            )
+        }
+
+        if (enc != null && emitted > 0) {
+            val window = enc.window() ?: return
+            if (!inferenceBusy.compareAndSet(false, true)) return
+            try {
+                inferenceExecutor.execute {
+                    try {
+                        val classification = engine?.classify(window)
+                        mainHandler.post {
+                            inferenceBusy.set(false)
+                            if (active && gestureActive && classification != null) onProbabilities(classification)
+                        }
+                    } catch (t: Throwable) {
+                        inferenceBusy.set(false)
+                        mainHandler.post {
+                            if (active) GestureRepository.update { it.copy(message = "推理错误：${t.message ?: t.javaClass.simpleName}") }
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+                inferenceBusy.set(false)
+            }
+        }
+    }
+
+    // ---------------- periodic tick ----------------
+
+    private fun tick() {
+        if (!active) return
+        val now = System.currentTimeMillis()
+        while (sampleTimes.isNotEmpty()) {
+            val first = sampleTimes.peekFirst() ?: break
+            if (now - first <= 2000L) break
+            sampleTimes.pollFirst()
+        }
+        val hz = sampleTimes.size / 2.0
+        val controller = band
+        if (bandReady && controller != null && now - lastPingAt > 5000L) {
+            lastPingAt = now
+            controller.sendQuiet(Protocol.command("ping"))
+        }
+        val fs = forwarder.stats()
+        val st = GestureRepository.state.value
+        val stale = lastFrameAt > 0L && now - lastFrameAt > 3000L && bandReady
+        var next: GestureUiState = st.copy(
+            hz = hz,
+            listening = bandReady,
+            sampleCount = processor.samples(),
+            gaps = processor.gaps(),
+            activity = processor.classify(),
+            steps = processor.steps(),
+            cadence = processor.cadence(),
+            rms = processor.rms(),
+            peak = processor.peak(),
+            pitch = processor.pitchDeg(),
+            roll = processor.rollDeg(),
+            recording = recorder.isRecording,
+            recordRows = recorder.rows,
+            recordDurationMs = recorder.durationMs,
+            recordFile = recorder.currentFile()?.absolutePath ?: st.recordFile,
+            frames = processor.frames(),
+            linkStale = stale,
+        )
+        if (st.forwardEnabled) {
+            next = next.copy(
+                forwardState = fs.state,
+                forwardChunks = fs.chunks,
+                forwardBytes = fs.bytes,
+                forwardErrors = fs.errors,
+                forwardDropped = fs.dropped,
+                forwardLastError = fs.lastError,
+            )
+        }
+        GestureRepository.update { next }
+        if (!gestureActive) updateIdleNotification(false)
+    }
+
+    // ---------------- user actions ----------------
+
+    private fun reconnect() {
+        val controller = band
+        if (controller != null) {
+            runCatching { controller.disconnect() }
+            runCatching { controller.connect() }
+        }
+        bandStreamingConfigured = false
+        resetGestureStreaming()
+        log("重连")
+    }
+
+    private fun toggleRecording() {
+        if (recorder.isRecording) {
+            recorder.stop()
+            val f = recorder.currentFile()
+            lastCsvFile = f
+            GestureRepository.update { it.copy(recording = false, recordRows = recorder.rows, recordDurationMs = 0) }
+            log("CSV 已保存: ${f?.absolutePath ?: ""}")
+            return
+        }
+        try {
+            val f = recorder.start(File(applicationContext.getExternalFilesDir(null), "sessions"))
+            lastCsvFile = f
+            GestureRepository.update {
+                it.copy(recording = true, recordFile = f.absolutePath, recordRows = 0, recordDurationMs = 0)
+            }
+            log("开始记录 → ${f.absolutePath}")
+        } catch (e: Exception) {
+            log("无法创建 CSV: ${e.message}")
+        }
+    }
+
+    private fun toggleForwarding() {
+        val st = GestureRepository.state.value
+        if (st.forwardEnabled) {
+            forwarder.stop()
+            forwardingActive = false
+            GestureRepository.update { it.copy(forwardEnabled = false, forwardState = "OFF") }
+            log("网络转发已停止")
+            updateIdleNotification(force = true)
+            return
+        }
+        val t = if (st.forwardTransport == "TCP") NetworkForwarder.Transport.TCP else NetworkForwarder.Transport.UDP
+        val host = st.forwardHost.trim()
+        val port = st.forwardPort.toIntOrNull() ?: 0
+        if (host.isEmpty() || port !in 1..65535) {
+            log("网络转发配置无效：请填写主机和 1-65535 端口")
+            return
+        }
+        val ok = forwarder.start(NetworkForwarder.Config(t, host, port))
+        if (ok) {
+            forwardingActive = true
+            GestureRepository.update {
+                it.copy(
+                    forwardEnabled = true,
+                    forwardHost = host,
+                    forwardPort = port.toString(),
+                    forwardState = "CONNECTING",
+                    forwardChunks = 0, forwardBytes = 0, forwardErrors = 0, forwardDropped = 0,
+                    forwardLastError = "",
+                )
+            }
+            log("网络转发已启动: ${t.name} $host:$port")
+            updateIdleNotification(force = true)
+        } else {
+            log("网络转发启动失败")
+        }
+    }
+
+    private fun clearSession() {
+        processor.reset()
+        sampleTimes.clear()
+        GestureRepository.wave.clear()
+        lastSeq = -1L
+        lostFrames = 0L
+        ignoredPayloads = 0
+        lastFrameAt = 0L
+        lastIntervalMs = GestureRepository.state.value.watchIntervalMs.takeIf { it > 0 } ?: 60
+        processor.setNominalPeriod(lastIntervalMs)
+        encoder?.reset(); trigger.reset(); smoothProbs = null
+        GestureRepository.update {
+            it.copy(
+                lastSampleX = 0.0, lastSampleY = 0.0, lastSampleZ = 0.0,
+                magnitude = 0.0, hz = 0.0, sampleCount = 0,
+                payloadCount = 0, lastPayloadSize = 0,
+                frames = 0, lastSeq = -1, lostFrames = 0, gaps = 0,
+                activity = SignalProcessor.ACT_STILL, steps = 0, cadence = 0.0,
+                rms = 0.0, peak = 0.0, pitch = 0.0, roll = 0.0,
+                lastFrameAt = 0, linkStale = false,
+                logs = emptyList(),
+            )
+        }
+        log("已清空统计与会话数据。")
     }
 
     private fun onProbabilities(clf: GestureEngine.Classification) {
-        if (!active) return
+        if (!active || !gestureActive) return
         val cfg = modelConfig ?: return
         val raw = clf.probabilities
         if (raw.size != cfg.classes.size) return
@@ -369,7 +847,7 @@ class GestureControlService : Service(), WearableBandController.Callback {
                     )
                 }
                 if (!ok) {
-                    val toast = if (action.requiresAccessibility) "请先在首页开启无障碍服务" else "当前设备无法执行：${action.label}"
+                    val toast = if (action.requiresAccessibility) "请先在设置中开启无障碍服务" else "当前设备无法执行：${action.label}"
                     Toast.makeText(applicationContext, toast, Toast.LENGTH_SHORT).show()
                 }
                 updateNotificationNow("$gesture · ${action.label}", "${(decision.confidence * 100).roundToInt()}% · ${engine?.backend ?: ""}")
@@ -388,7 +866,7 @@ class GestureControlService : Service(), WearableBandController.Callback {
     }
 
     private fun updateVisuals(label: String?, confidence: Float, pulse: Boolean = false, force: Boolean = false) {
-        if (!active) return
+        if (!active || !gestureActive) return
         val cfg = modelConfig
         val now = SystemClock.elapsedRealtime()
         val backend = engine?.backend ?: "—"
@@ -424,6 +902,22 @@ class GestureControlService : Service(), WearableBandController.Callback {
         }
     }
 
+    private fun updateIdleNotification(force: Boolean) {
+        if (!active || gestureActive) return
+        val now = SystemClock.elapsedRealtime()
+        if (!force && now - lastNotifUpdate < 500L) return
+        lastNotifUpdate = now
+        val st = GestureRepository.state.value
+        val title = if (bandReady) "传感器在线" else "等待手环"
+        val subtitle = when {
+            !bandReady -> st.bandStatus
+            st.forwardEnabled -> "转发中 · ${st.forwardState}"
+            st.recording -> "录制中"
+            else -> "监听中"
+        }
+        updateNotificationNow(title, subtitle)
+    }
+
     private fun updateNotificationNow(title: String, subtitle: String) {
         if (!active) return
         if (title == lastNotifTitle && subtitle == lastNotifSubtitle) return
@@ -435,19 +929,26 @@ class GestureControlService : Service(), WearableBandController.Callback {
         } catch (_: Exception) {}
     }
 
+    private fun log(msg: String) {
+        val line = timeFmt.format(Date()) + "  " + msg
+        GestureRepository.update { it.copy(logs = (it.logs + line).takeLast(160)) }
+    }
+
     private fun stopEverything() {
-        if (!active) {
-            // Still make sure overlay/engine are cleaned up if partially initialized.
-        }
         active = false
         mainHandler.removeCallbacksAndMessages(null)
+        forwardingActive = false
+        runCatching { forwarder.stop() }
+        runCatching { recorder.stop() }
         val controller = band
         band = null
         bandReady = false
         bandStreamingConfigured = false
         modelReady = false
+        gestureActive = false
+        gestureOwnsSampling = false
         if (controller != null) {
-            runCatching { controller.sendQuiet(BandProtocol.command("stop")) }
+            runCatching { controller.sendQuiet(Protocol.command("stop")) }
             runCatching { controller.disconnect() }
         }
         runCatching { overlay?.hide() }
@@ -458,8 +959,8 @@ class GestureControlService : Service(), WearableBandController.Callback {
         trigger.reset()
         smoothProbs = null
         modelConfig = null
-        inferenceExecutor.shutdownNow()
-        ioExecutor.shutdownNow()
+        runCatching { inferenceExecutor.shutdownNow() }
+        runCatching { ioExecutor.shutdownNow() }
         val eng = engine
         engine = null
         runCatching { eng?.close() }
@@ -473,20 +974,21 @@ class GestureControlService : Service(), WearableBandController.Callback {
         lastNotifSubtitle = ""
         GestureRepository.update {
             it.copy(
-                serviceRunning = false, bandStatus = "未连接", bandReady = false,
+                serviceRunning = false, gestureActive = false,
+                bandStatus = "未连接", bandReady = false, listening = false,
+                watchRunning = false,
                 modelReady = false, backend = "—", probabilities = emptyList(),
                 topLabel = "待机", topConfidence = 0f, lastAction = "",
                 overlayActive = false, message = "",
+                recording = false, forwardEnabled = false, forwardState = "OFF",
+                linkStale = false,
             )
         }
     }
 
     override fun onDestroy() {
-        if (active) {
-            stopEverything()
-        } else {
-            runCatching { if (wakeLock?.isHeld == true) wakeLock?.release() }
-        }
+        if (active) stopEverything()
+        else runCatching { if (wakeLock?.isHeld == true) wakeLock?.release() }
         super.onDestroy()
     }
 }
